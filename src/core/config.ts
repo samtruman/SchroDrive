@@ -126,6 +126,9 @@ export const config = {
   tokenResetTimezone: process.env.TOKEN_RESET_TIMEZONE || 'Australia/Sydney',
   // Mount settings
   mountBase: defaultMountBase,
+  // Path where Radarr/Sonarr see the provider mount. This may differ from
+  // SchroDrive's own mount path when containers use different bind paths.
+  arrMountBase: process.env.ARR_MOUNT_BASE || defaultMountBase,
   rclonePath: process.env.RCLONE_PATH || "rclone",
   // An explicit MOUNT_OPTIONS value overrides the individual mount settings.
   // Keep it empty by default so MOUNT_* cache variables are actually honored.

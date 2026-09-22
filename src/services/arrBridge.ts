@@ -239,6 +239,19 @@ function getDownloadsPath(): string {
   return process.env.ARR_DOWNLOADS_PATH || path.join(config.mountBase, 'downloads');
 }
 
+/**
+ * Maps a provider file path from SchroDrive's mount namespace to the path
+ * visible to Radarr/Sonarr. Remote-path mappings do not rewrite symlink
+ * targets, so the link must contain the consumer-visible path itself.
+ */
+export function getArrVisibleMountPath(filePath: string): string {
+  const relativePath = path.relative(config.mountBase, filePath);
+  if (relativePath === '' || relativePath === '..' || relativePath.startsWith(`..${path.sep}`) || path.isAbsolute(relativePath)) {
+    return filePath;
+  }
+  return path.join(config.arrMountBase, relativePath);
+}
+
 /** Ensures the downloads staging directory exists. */
 async function ensureDownloadsDir(): Promise<void> {
   const dir = getDownloadsPath();
@@ -422,7 +435,7 @@ async function scanMountsForCompleted(): Promise<void> {
             const relativePath = path.relative(path.dirname(symlinkPath), file.path);
             // Remove existing symlink if it exists
             try { await fsp.unlink(symlinkPath); } catch { /* doesn't exist */ }
-            await fsp.symlink(file.path, symlinkPath);
+            await fsp.symlink(getArrVisibleMountPath(file.path), symlinkPath);
           } catch (err: any) {
             console.error(`${LOG_PREFIX} Failed to create symlink for ${file.name}: ${err?.message}`);
           }
