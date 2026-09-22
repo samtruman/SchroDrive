@@ -15,14 +15,17 @@
  */
 
 import express, { type Request, type Response } from 'express';
+import Busboy from 'busboy';
 import http from 'http';
 import fs from 'fs';
 import fsp from 'fs/promises';
 import path from 'path';
 import { config } from '../core/config';
 import { registry } from '../providers';
-import type { AddMagnetResult } from '../providers';
+import type { AddMagnetResult, TorrentInfo } from '../providers';
 import { sanitiseName } from '../core/utils';
+import { refreshRcloneMount } from './mount';
+import { getDb } from '../core/db';
 
 // ===========================================================================
 // Constants
@@ -91,6 +94,8 @@ interface TrackedTorrent {
   pollAttempts: number;
   /** Whether we've already scanned for mount files. */
   mountScanned: boolean;
+  /** Whether a targeted rclone refresh was requested after provider readiness. */
+  mountRefreshRequested: boolean;
 }
 
 // ===========================================================================
@@ -99,6 +104,91 @@ interface TrackedTorrent {
 
 /** All tracked torrents, keyed by uppercase info hash. */
 const tracked = new Map<string, TrackedTorrent>();
+let trackedStateLoaded = false;
+
+function persistTrackedTorrent(torrent: TrackedTorrent): void {
+  try {
+    getDb().prepare(`INSERT INTO arr_tracked_torrents (hash, state_json, updated_at)
+      VALUES (?, ?, ?) ON CONFLICT(hash) DO UPDATE SET state_json=excluded.state_json, updated_at=excluded.updated_at`)
+      .run(torrent.hash, JSON.stringify(torrent), Date.now());
+  } catch (err: any) {
+    console.warn(`${LOG_PREFIX} Could not persist tracked torrent ${torrent.hash.slice(0, 8)}: ${err?.message || String(err)}`);
+  }
+}
+
+function removePersistedTorrent(hash: string): void {
+  try { getDb().prepare('DELETE FROM arr_tracked_torrents WHERE hash = ?').run(hash); }
+  catch (err: any) { console.warn(`${LOG_PREFIX} Could not remove persisted torrent: ${err?.message || String(err)}`); }
+}
+
+function loadTrackedTorrents(): void {
+  if (trackedStateLoaded) return;
+  trackedStateLoaded = true;
+  try {
+    const rows = getDb().prepare('SELECT state_json FROM arr_tracked_torrents').all() as Array<{ state_json: string }>;
+    for (const row of rows) {
+      try {
+        const torrent = JSON.parse(row.state_json) as TrackedTorrent;
+        if (torrent?.hash && torrent?.magnet && torrent?.name) tracked.set(torrent.hash.toUpperCase(), torrent);
+      } catch { /* Ignore a corrupt record while restoring other torrents. */ }
+    }
+    if (rows.length) console.log(`${LOG_PREFIX} Restored ${tracked.size} tracked torrent(s) from SQLite`);
+  } catch (err: any) {
+    console.warn(`${LOG_PREFIX} Could not restore tracked torrents: ${err?.message || String(err)}`);
+  }
+}
+
+/** Normalises release names for deterministic provider fallback matching. */
+export function normaliseTorrentName(value: string): string {
+  return value
+    .normalize('NFKC')
+    .toLocaleLowerCase()
+    .replace(/[._-]+/g, ' ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+interface ProviderTorrentSnapshot {
+  provider: string;
+  torrent: TorrentInfo;
+}
+
+/**
+ * Correlates an Arr-tracked torrent with provider state. Provider ID is the
+ * authoritative key; normalised and fuzzy names are explicit fallbacks only.
+ */
+export function correlateProviderTorrent(
+  torrent: Pick<TrackedTorrent, 'name' | 'providerResults'>,
+  snapshots: ProviderTorrentSnapshot[],
+): ProviderTorrentSnapshot | undefined {
+  const successful = torrent.providerResults.filter((result) => result.success && result.id);
+  if (torrent.providerResults.length > 0 && successful.length === 0) return undefined;
+
+  for (const result of successful) {
+    const exact = snapshots.find((snapshot) =>
+      snapshot.provider === result.provider && String(snapshot.torrent.id) === String(result.id));
+    if (exact) return exact;
+  }
+
+  const normalisedName = normaliseTorrentName(torrent.name);
+  if (!normalisedName) return undefined;
+
+  const preferredSnapshots = successful.length > 0
+    ? snapshots.filter((snapshot) => successful.some((result) => result.provider === snapshot.provider))
+    : snapshots;
+  const normalised = preferredSnapshots.find((snapshot) =>
+    normaliseTorrentName(snapshot.torrent.name) === normalisedName);
+  if (normalised) return normalised;
+
+  const fuzzy = preferredSnapshots.find((snapshot) => {
+    const providerName = normaliseTorrentName(snapshot.torrent.name);
+    return providerName.length >= 20 && normalisedName.length >= 20 &&
+      (providerName.includes(normalisedName.slice(0, 20)) ||
+       normalisedName.includes(providerName.slice(0, 20)));
+  });
+  return fuzzy;
+}
 
 /** Express server instance. */
 let server: http.Server | null = null;
@@ -146,7 +236,7 @@ function extractMagnetName(magnet: string): string {
 
 /** Returns the base download path for symlinks. */
 function getDownloadsPath(): string {
-  return path.join(config.mountBase, 'downloads');
+  return process.env.ARR_DOWNLOADS_PATH || path.join(config.mountBase, 'downloads');
 }
 
 /** Ensures the downloads staging directory exists. */
@@ -176,21 +266,13 @@ async function pollDebridStatus(): Promise<void> {
 
   // Fetch torrent lists from all configured providers (cached, cheap)
   const providers = registry.ordered();
-  const allTorrents = new Map<string, { provider: string; status: string; progress: number; bytes: number; name: string }>();
+  const allTorrents: ProviderTorrentSnapshot[] = [];
 
   for (const p of providers) {
     try {
       const torrents = await p.listTorrents();
       for (const t of torrents) {
-        // Try to match by info hash or name
-        const key = t.name?.toUpperCase() || t.id;
-        allTorrents.set(key, {
-          provider: p.id,
-          status: t.status,
-          progress: t.progress,
-          bytes: t.bytes,
-          name: t.name,
-        });
+        allTorrents.push({ provider: p.id, torrent: t });
       }
     } catch (err: any) {
       // Non-fatal — provider might be temporarily unavailable
@@ -198,25 +280,34 @@ async function pollDebridStatus(): Promise<void> {
   }
 
   for (const torrent of pending) {
+    const before = `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.mountRefreshRequested}|${torrent.mountScanned}`;
     torrent.pollAttempts++;
 
-    // Try to find this torrent across providers
-    let found = false;
-    for (const [, info] of allTorrents) {
-      // Match by name (fuzzy — torrent names might differ slightly)
-      if (info.name && torrent.name &&
-          (info.name.toLowerCase().includes(torrent.name.toLowerCase().slice(0, 30)) ||
-           torrent.name.toLowerCase().includes(info.name.toLowerCase().slice(0, 30)))) {
-        found = true;
+    const match = correlateProviderTorrent(torrent, allTorrents);
+    const found = !!match;
+    if (match) {
+        const info = match.torrent;
+        const wasReady = torrent.progress >= 1.0;
         torrent.progress = info.progress / 100; // Normalise to 0.0–1.0
         torrent.size = info.bytes || torrent.size;
-        torrent.name = info.name || torrent.name;
 
         // Map debrid status to qBit state
         const s = info.status.toLowerCase();
         if (s === 'downloaded' || s === 'seeding' || s === 'finished' ||
             s === 'cached' || s === 'completed' || info.progress >= 100) {
           torrent.progress = 1.0;
+          if (!wasReady && !torrent.mountRefreshRequested) {
+            torrent.mountRefreshRequested = true;
+            refreshRcloneMount(match.provider, `__all__/${sanitiseName(info.name || torrent.name)}`)
+              .then((refreshed) => {
+                if (!refreshed) {
+                  console.warn(`${LOG_PREFIX} Targeted mount refresh unavailable for ${match.provider}`);
+                }
+              })
+              .catch((err: any) => {
+                console.warn(`${LOG_PREFIX} Targeted mount refresh failed for ${match.provider}: ${err?.message || String(err)}`);
+              });
+          }
           // Don't set to uploading yet — wait for mount scan to find files
           if (!torrent.mountScanned) {
             torrent.state = 'stalledDL'; // Signal: ready but waiting for mount
@@ -228,8 +319,6 @@ async function pollDebridStatus(): Promise<void> {
         } else {
           torrent.state = 'downloading';
         }
-        break;
-      }
     }
 
     // If torrent has been pending for ages with no match, mark as error
@@ -237,6 +326,10 @@ async function pollDebridStatus(): Promise<void> {
       console.warn(`${LOG_PREFIX} Torrent "${torrent.name}" not found on any provider after ${torrent.pollAttempts} polls — marking as error`);
       torrent.state = 'error';
     }
+    const after = `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.mountRefreshRequested}|${torrent.mountScanned}`;
+    // Persist meaningful transitions immediately; checkpoint the retry counter
+    // every fifth poll to avoid unnecessary WAL writes on the microSD.
+    if (before !== after || torrent.pollAttempts % 5 === 0) persistTrackedTorrent(torrent);
   }
 }
 
@@ -278,11 +371,17 @@ async function scanMountsForCompleted(): Promise<void> {
             for (const entry of entries) {
               const entryLower = entry.toLowerCase();
               const nameLower = torrent.name.toLowerCase();
+              const entryNormalised = normaliseTorrentName(entry);
+              const nameNormalised = normaliseTorrentName(torrent.name);
 
               // Fuzzy match: entry contains significant portion of torrent name or vice versa
               if (entryLower.includes(nameLower.slice(0, 20)) ||
                   nameLower.includes(entryLower.slice(0, 20)) ||
-                  entryLower.replace(/[.\-_]/g, ' ') === nameLower.replace(/[.\-_]/g, ' ')) {
+                  entryLower.replace(/[.\-_]/g, ' ') === nameLower.replace(/[.\-_]/g, ' ') ||
+                  entryNormalised === nameNormalised ||
+                  (entryNormalised.length >= 20 && nameNormalised.length >= 20 &&
+                   (entryNormalised.includes(nameNormalised.slice(0, 20)) ||
+                    nameNormalised.includes(entryNormalised.slice(0, 20))))) {
                 const fullPath = path.join(searchDir, entry);
                 const stat = await fsp.stat(fullPath);
 
@@ -316,13 +415,14 @@ async function scanMountsForCompleted(): Promise<void> {
         await fsp.mkdir(torrentDir, { recursive: true });
 
         for (const file of foundFiles) {
-          const symlinkPath = path.join(torrentDir, file.name);
+            const symlinkPath = path.join(torrentDir, file.name);
           try {
-            // Create relative symlink
+            // Use the stable mount path so Arr imports survive staging cleanup
+            await fsp.mkdir(path.dirname(symlinkPath), { recursive: true });
             const relativePath = path.relative(path.dirname(symlinkPath), file.path);
             // Remove existing symlink if it exists
             try { await fsp.unlink(symlinkPath); } catch { /* doesn't exist */ }
-            await fsp.symlink(relativePath, symlinkPath);
+            await fsp.symlink(file.path, symlinkPath);
           } catch (err: any) {
             console.error(`${LOG_PREFIX} Failed to create symlink for ${file.name}: ${err?.message}`);
           }
@@ -337,6 +437,7 @@ async function scanMountsForCompleted(): Promise<void> {
         torrent.savePath = path.join(getDownloadsPath(), torrent.category || '');
         torrent.contentPath = torrentDir;
         torrent.size = foundFiles.reduce((sum, f) => sum + f.size, 0);
+        persistTrackedTorrent(torrent);
 
         console.log(`${LOG_PREFIX} ✅ Torrent "${torrent.name}" completed — ${foundFiles.length} file(s) symlinked to ${torrentDir}`);
       }
@@ -347,17 +448,20 @@ async function scanMountsForCompleted(): Promise<void> {
 }
 
 /** Recursively scans a directory for video files. */
-async function scanDirRecursive(dir: string): Promise<Array<{ name: string; size: number; path: string }>> {
+export async function scanDirRecursive(
+  dir: string,
+  rootDir = dir,
+): Promise<Array<{ name: string; size: number; path: string }>> {
   const results: Array<{ name: string; size: number; path: string }> = [];
   try {
     const entries = await fsp.readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        results.push(...await scanDirRecursive(full));
+        results.push(...await scanDirRecursive(full, rootDir));
       } else if (entry.isFile() && isMediaFile(entry.name)) {
         const stat = await fsp.stat(full);
-        results.push({ name: entry.name, size: stat.size, path: full });
+        results.push({ name: path.relative(rootDir, full), size: stat.size, path: full });
       }
     }
   } catch {
@@ -393,6 +497,56 @@ function handleLogin(_req: Request, res: Response): void {
   // Always accept — no real auth needed (internal network)
   res.setHeader('Set-Cookie', 'SID=schrodrive; Path=/');
   res.send('Ok.');
+}
+
+/**
+ * Parse qBittorrent's multipart form requests without buffering file uploads.
+ *
+ * Radarr and Sonarr switch from urlencoded data to multipart when the magnet
+ * URI is larger than their form-data threshold.  The qBittorrent endpoint is
+ * field-oriented for the URL path, so PR0 only collects fields and drains any
+ * file stream; it deliberately does not claim to support `.torrent` uploads.
+ */
+function parseMultipartForm(req: Request, res: Response, next: (err?: unknown) => void): void {
+  if (!req.is('multipart/form-data')) {
+    next();
+    return;
+  }
+
+  let parser: ReturnType<typeof Busboy>;
+  try {
+    parser = Busboy({
+      headers: req.headers,
+      limits: {
+        fields: 32,
+        fieldSize: 2 * 1024 * 1024,
+        files: 0,
+      },
+    });
+  } catch (err) {
+    next(err);
+    return;
+  }
+
+  const body: Record<string, string | string[]> = {};
+  const addField = (name: string, value: string): void => {
+    const previous = body[name];
+    if (previous === undefined) body[name] = value;
+    else if (Array.isArray(previous)) previous.push(value);
+    else body[name] = [previous, value];
+  };
+
+  parser.on('field', (name, value) => addField(name, value));
+  // Drain unexpected file parts so the request can complete without creating
+  // temporary files. Binary `.torrent` upload remains intentionally unsupported.
+  parser.on('file', (_name, file) => file.resume());
+  parser.once('error', next);
+  parser.once('finish', () => {
+    req.body = body;
+    next();
+  });
+
+  req.pipe(parser);
 }
 
 /** GET /api/v2/auth/logout */
@@ -485,9 +639,11 @@ async function handleAddTorrent(req: Request, res: Response): Promise<void> {
         files: [],
         pollAttempts: 0,
         mountScanned: false,
+        mountRefreshRequested: false,
       };
 
       tracked.set(hash, torrent);
+      persistTrackedTorrent(torrent);
 
       // Submit to debrid providers in background (don't block the response)
       const addStrategy = config.addStrategy || 'all';
@@ -498,10 +654,12 @@ async function handleAddTorrent(req: Request, res: Response): Promise<void> {
             id: r.result?.id || '',
             success: r.success,
           }));
+          persistTrackedTorrent(torrent);
 
           const successCount = results.filter((r) => r.success).length;
           if (successCount === 0) {
             torrent.state = 'error';
+            persistTrackedTorrent(torrent);
             console.error(`${LOG_PREFIX} ❌ All providers failed for "${name}"`);
           } else {
             console.log(`${LOG_PREFIX} ✅ Submitted "${name}" to ${successCount} provider(s)`);
@@ -509,6 +667,7 @@ async function handleAddTorrent(req: Request, res: Response): Promise<void> {
         })
         .catch((err: any) => {
           torrent.state = 'error';
+          persistTrackedTorrent(torrent);
           console.error(`${LOG_PREFIX} ❌ Failed to submit "${name}": ${err?.message}`);
         });
     }
@@ -699,6 +858,7 @@ function handleDeleteTorrent(req: Request, res: Response): void {
       }
 
       tracked.delete(hash);
+      removePersistedTorrent(hash);
     }
   }
 
@@ -725,15 +885,45 @@ function handleSetCategory(req: Request, res: Response): void {
     if (torrent) {
       torrent.category = category;
       torrent.savePath = path.join(getDownloadsPath(), category);
+      persistTrackedTorrent(torrent);
     }
   }
 
   res.send('Ok.');
 }
 
+/** POST /api/v2/torrents/setLocation — updates local staging metadata only. */
+function handleSetLocation(req: Request, res: Response): void {
+  const hashes = (req.body?.hashes as string || '').toUpperCase();
+  const location = String(req.body?.location || '');
+  if (!location) {
+    res.status(400).send('Missing location');
+    return;
+  }
+  for (const hash of hashes.split('|').filter(Boolean)) {
+    const torrent = tracked.get(hash);
+    if (!torrent) continue;
+    torrent.savePath = location;
+    if (!torrent.mountScanned) torrent.contentPath = location;
+    persistTrackedTorrent(torrent);
+  }
+  res.send('Ok.');
+}
+
 /** GET /api/v2/torrents/categories — Return known categories. */
 function handleCategories(_req: Request, res: Response): void {
   const cats: Record<string, { name: string; savePath: string }> = {};
+
+  // qBittorrent categories survive restarts. Restore categories created by
+  // Radarr/Sonarr before adding categories inferred from tracked torrents.
+  try {
+    const rows = getDb().prepare('SELECT name, save_path FROM arr_categories').all() as Array<{ name: string; save_path: string }>;
+    for (const row of rows) {
+      if (row.name) cats[row.name] = { name: row.name, savePath: row.save_path };
+    }
+  } catch (err: any) {
+    console.warn(`${LOG_PREFIX} Could not restore qBittorrent categories: ${err?.message || String(err)}`);
+  }
 
   // Collect categories from tracked torrents
   for (const t of tracked.values()) {
@@ -757,13 +947,42 @@ function handleCategories(_req: Request, res: Response): void {
 }
 
 /** POST /api/v2/torrents/createCategory — Create a category. */
-function handleCreateCategory(_req: Request, res: Response): void {
-  // No-op — we auto-create categories
+function handleCreateCategory(req: Request, res: Response): void {
+  const name = String(req.body?.category || req.body?.name || '').trim();
+  if (!name) {
+    res.status(400).send('Missing category');
+    return;
+  }
+  const savePath = String(req.body?.savePath || req.body?.save_path || path.join(getDownloadsPath(), name));
+  try {
+    getDb().prepare(`INSERT INTO arr_categories (name, save_path, updated_at)
+      VALUES (?, ?, ?) ON CONFLICT(name) DO UPDATE SET save_path=excluded.save_path, updated_at=excluded.updated_at`)
+      .run(name, savePath, Date.now());
+  } catch (err: any) {
+    console.warn(`${LOG_PREFIX} Could not persist qBittorrent category ${name}: ${err?.message || String(err)}`);
+    res.status(500).send('Could not persist category');
+    return;
+  }
   res.send('Ok.');
 }
 
 /** POST /api/v2/torrents/editCategory — Edit a category. */
-function handleEditCategory(_req: Request, res: Response): void {
+function handleEditCategory(req: Request, res: Response): void {
+  const name = String(req.body?.category || req.body?.name || '').trim();
+  if (!name) {
+    res.status(400).send('Missing category');
+    return;
+  }
+  const savePath = String(req.body?.savePath || req.body?.save_path || path.join(getDownloadsPath(), name));
+  try {
+    getDb().prepare(`INSERT INTO arr_categories (name, save_path, updated_at)
+      VALUES (?, ?, ?) ON CONFLICT(name) DO UPDATE SET save_path=excluded.save_path, updated_at=excluded.updated_at`)
+      .run(name, savePath, Date.now());
+  } catch (err: any) {
+    console.warn(`${LOG_PREFIX} Could not persist qBittorrent category ${name}: ${err?.message || String(err)}`);
+    res.status(500).send('Could not persist category');
+    return;
+  }
   res.send('Ok.');
 }
 
@@ -829,6 +1048,7 @@ export async function startArrBridge(): Promise<void> {
   console.log(`${LOG_PREFIX} Starting *arr bridge (fake qBittorrent v${FAKE_QBIT_VERSION}) on port ${port}...`);
 
   await ensureDownloadsDir();
+  loadTrackedTorrents();
 
   const app = express();
 
@@ -847,7 +1067,7 @@ export async function startArrBridge(): Promise<void> {
   app.get('/api/v2/app/buildInfo', handleBuildInfo);
 
   // --- Torrents ---
-  app.post('/api/v2/torrents/add', handleAddTorrent);
+  app.post('/api/v2/torrents/add', parseMultipartForm, handleAddTorrent);
   app.get('/api/v2/torrents/info', handleTorrentInfo);
   app.get('/api/v2/torrents/properties', handleTorrentProperties);
   app.get('/api/v2/torrents/files', handleTorrentFiles);
@@ -855,6 +1075,7 @@ export async function startArrBridge(): Promise<void> {
   app.post('/api/v2/torrents/pause', handlePause);
   app.post('/api/v2/torrents/resume', handleResume);
   app.post('/api/v2/torrents/setCategory', handleSetCategory);
+  app.post('/api/v2/torrents/setLocation', handleSetLocation);
   app.get('/api/v2/torrents/categories', handleCategories);
   app.post('/api/v2/torrents/createCategory', handleCreateCategory);
   app.post('/api/v2/torrents/editCategory', handleEditCategory);
@@ -934,4 +1155,10 @@ export async function stopArrBridge(): Promise<void> {
       resolve();
     });
   });
+}
+
+/** Test-only process reset used to verify SQLite recovery without a second process. */
+export function resetArrBridgeStateForTests(): void {
+  tracked.clear();
+  trackedStateLoaded = false;
 }

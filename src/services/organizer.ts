@@ -15,13 +15,18 @@
  * @module organizer
  */
 
+import { validationMountPrecheck, validateOrganizerDiscovery } from "./validationMountPrecheck";
 import * as fs from "fs";
 import * as fsp from "fs/promises";
 import * as path from "path";
+import { createHash } from "crypto";
 import axios from "axios";
 import { config } from "../core/config";
 import { classifyTorrent } from "../core/mediaClassifier";
 import { getWebdavOrganiserRoots } from "./mount";
+import { parseMediaFilename, selectMediaCandidate } from "./mediaParser";
+import { parseDavDebridFilename } from "./davdebridParser";
+import { getOrganizerReview, recordOrganizerReview, type ReviewOverride } from "./organizerReview";
 
 // ===========================================================================
 // Types & Constants
@@ -165,7 +170,7 @@ function pad4(n: number): string { return `${n}`.padStart(4, "0"); }
  * Result of parsing a media filename. Contains the classified type and
  * extracted metadata (title/show name, season, episode, year, etc.).
  */
-interface Parsed {
+export interface Parsed {
   /** The classified media type. */
   type: MediaType;
   /** Movie title (only for type "movie"). */
@@ -182,6 +187,34 @@ interface Parsed {
   absolute?: number;
   /** File extension including the dot (e.g. ".mkv"). */
   ext: string;
+}
+
+/** Apply a persisted manual identity decision without changing release names. */
+export function applyOrganizerReviewOverride(parsed: Parsed, override: ReviewOverride, sourceBasename: string): Parsed {
+  const type = override.kind === "movie"
+    ? "movie"
+    : override.kind === "episode"
+      ? "tv"
+      : parsed.type;
+  const title = override.title?.trim();
+  const year = override.year ?? parsed.year;
+  const ext = parsed.ext || path.extname(sourceBasename);
+
+  if (type === "movie") {
+    return { type: "movie", title: title || parsed.title, year, ext };
+  }
+  if (type === "tv") {
+    return {
+      type: "tv",
+      show: title || parsed.show,
+      year,
+      season: override.season ?? parsed.season,
+      episode: override.episode ?? parsed.episode,
+      absolute: parsed.absolute,
+      ext,
+    };
+  }
+  return parsed;
 }
 
 /**
@@ -289,10 +322,28 @@ function guessTitleFromFilename(baseNoExt: string): string {
  * @param fullPath - The absolute path (used for parent directory hints).
  * @returns A {@link Parsed} object with the extracted metadata.
  */
-function parseFilename(fileName: string, fullPath: string): Parsed {
+export function parseFilename(fileName: string, fullPath: string): Parsed {
   const ext = path.extname(fileName);
   const baseNoExt = fileName.slice(0, -ext.length);
   const cleaned = sanitize(baseNoExt);
+
+  // Apply the historical DavDebrid/Plex classification boundary before the
+  // broader SchröDrive heuristics. This prevents a four-digit movie year from
+  // being interpreted as an absolute TV episode.
+  const dav = parseDavDebridFilename(fileName);
+  if (dav.type === "movie" && dav.title) {
+    return { type: "movie", title: dav.title, year: dav.year, ext };
+  }
+  if (dav.type === "episode" && dav.title) {
+    return {
+      type: "tv",
+      show: dav.title,
+      season: dav.season,
+      episode: dav.episode,
+      episodeEnd: dav.episodeEnd,
+      ext,
+    };
+  }
 
   const pathHints = findShowHintFromPath(fullPath);
 
@@ -392,6 +443,54 @@ function parseFilename(fileName: string, fullPath: string): Parsed {
   return { type: "unknown", ext };
 }
 
+/**
+ * Applies the pure structured parser only where it adds identity information
+ * without changing provider classification or Arr naming. The legacy parser
+ * remains the fallback for unsupported/ambiguous releases.
+ */
+function enrichWithStructuredIdentity(parsed: Parsed, fileName: string, fullPath: string): Parsed {
+  const structured = parseMediaFilename(fileName, fullPath);
+  if (structured.status !== "matched" || !structured.title || structured.confidence < 0.8) {
+    return parsed;
+  }
+
+  if (structured.kind === "episode") {
+    return {
+      type: "tv",
+      show: structured.title,
+      season: structured.season,
+      episode: structured.episode,
+      absolute: undefined,
+      year: structured.year ?? parsed.year,
+      ext: parsed.ext,
+    };
+  }
+
+  if (structured.kind === "anime-episode") {
+    return {
+      type: "tv",
+      show: structured.title,
+      absolute: structured.absoluteEpisode,
+      year: structured.year ?? parsed.year,
+      ext: parsed.ext,
+    };
+  }
+
+  // An explicit movie year is allowed to correct a false TV/absolute parse.
+  if (structured.kind === "movie" && structured.year) {
+    return {
+      type: "movie",
+      title: structured.title,
+      year: structured.year,
+      ext: parsed.ext,
+    };
+  }
+
+  return parsed.type === "unknown"
+    ? { type: "movie", title: structured.title, year: structured.year, ext: parsed.ext }
+    : parsed;
+}
+
 // ===========================================================================
 // Metadata Lookup
 // ===========================================================================
@@ -420,7 +519,18 @@ async function tmdbSearch(title: string, prefer: "tv" | "movie", year?: number):
     const url = prefer === "movie" ? "https://api.themoviedb.org/3/search/movie" : "https://api.themoviedb.org/3/search/tv";
     const { data } = await axios.get(url, { params, timeout: 10000 });
     const results = Array.isArray(data?.results) ? data.results : [];
-    const best = results[0];
+    const candidates = results.map((item: any) => ({
+      id: String(item.id),
+      title: prefer === "movie" ? (item.title || item.original_title || "") : (item.name || item.original_name || ""),
+      kind: prefer === "movie" ? "movie" as const : "show" as const,
+      year: Number(String(prefer === "movie" ? item.release_date : item.first_air_date || "").slice(0, 4)) || undefined,
+    }));
+    const selection = selectMediaCandidate(
+      { title, year, kind: prefer === "movie" ? "movie" : "episode" },
+      candidates,
+    );
+    if (selection.status !== "matched" || !selection.candidate) return {};
+    const best = results.find((item: any) => String(item.id) === String(selection.candidate?.id));
     if (!best) return {};
     if (prefer === "movie") {
       return {
@@ -457,7 +567,17 @@ async function tvmazeSearch(title: string, year?: number): Promise<{
     const url = "https://api.tvmaze.com/search/shows";
     const { data } = await axios.get(url, { params: { q: title }, timeout: 10000 });
     const arr = Array.isArray(data) ? data : [];
-    const best = arr[0]?.show;
+    const selection = selectMediaCandidate(
+      { title, year, kind: "episode" },
+      arr.map((item: any) => ({
+        id: String(item?.show?.id ?? ""),
+        title: item?.show?.name || "",
+        kind: "show" as const,
+        year: Number(String(item?.show?.premiered || "").slice(0, 4)) || undefined,
+      })),
+    );
+    if (selection.status !== "matched" || !selection.candidate) return {};
+    const best = arr.find((item: any) => String(item?.show?.id ?? "") === String(selection.candidate?.id))?.show;
     if (!best) return {};
     const name = best.name || title;
     const premiered = best.premiered ? Number(String(best.premiered).slice(0, 4)) : year;
@@ -484,7 +604,17 @@ async function itunesMovieSearch(title: string, year?: number): Promise<{
     const url = "https://itunes.apple.com/search";
     const { data } = await axios.get(url, { params: { term: title, media: "movie", limit: 5 }, timeout: 10000 });
     const results = Array.isArray(data?.results) ? data.results : [];
-    const best = results[0];
+    const selection = selectMediaCandidate(
+      { title, year, kind: "movie" },
+      results.map((item: any, index: number) => ({
+        id: String(item?.trackId ?? index),
+        title: item?.trackName || "",
+        kind: "movie" as const,
+        year: item?.releaseDate ? new Date(item.releaseDate).getFullYear() : undefined,
+      })),
+    );
+    if (selection.status !== "matched" || !selection.candidate) return {};
+    const best = results.find((item: any, index: number) => String(item?.trackId ?? index) === String(selection.candidate?.id));
     if (!best) return {};
     const name = best.trackName || title;
     const y = best.releaseDate ? new Date(best.releaseDate).getFullYear() : year;
@@ -514,13 +644,33 @@ async function itunesMovieSearch(title: string, year?: number): Promise<{
  * @param srcFullPath - The full path to the source file (used for torrent dir classification).
  * @returns The absolute target path, or `null` if type is unknown.
  */
-function computeTarget(p: Parsed, srcBaseName: string, srcFullPath?: string): string | null {
+export type OrganizerFilenameMode = "canonical" | "original";
+
+/**
+ * Selects the final basename without changing the canonical directory layout.
+ * The source basename is already a filesystem basename, so preserving it does
+ * not allow a release filename to escape the computed destination directory.
+ */
+export function selectOrganizerFilename(
+  mode: OrganizerFilenameMode,
+  canonicalFilename: string,
+  sourceFilename: string,
+): string {
+  return mode === "original" ? path.basename(sourceFilename) : canonicalFilename;
+}
+
+export function computeTarget(
+  p: Parsed,
+  srcBaseName: string,
+  srcFullPath?: string,
+  filenameMode: OrganizerFilenameMode = config.organizerFilenameMode,
+): string | null {
   const orgBase = config.organizedBase;
   if (p.type === "movie") {
     const title = p.title ? sanitize(p.title) : sanitize(path.parse(srcBaseName).name);
     const folder = p.year ? `${title} (${p.year})` : title;
     const dstDir = path.join(orgBase, "Movies", folder);
-    const dstName = `${folder}${p.ext}`;
+    const dstName = selectOrganizerFilename(filenameMode, `${folder}${p.ext}`, srcBaseName);
     return path.join(dstDir, dstName);
   }
   if (p.type === "tv") {
@@ -547,28 +697,35 @@ function computeTarget(p: Parsed, srcBaseName: string, srcFullPath?: string): st
       if (typeof p.season === "number" && typeof p.episode === "number") {
         const seasonDir = `Season ${pad2(p.season)}`;
         const epStr = `${show} S${pad2(p.season)}E${pad2(p.episode)}`;
-        return path.join(orgBase, "Anime", showDir, seasonDir, `${epStr}${p.ext}`);
+        const dstName = selectOrganizerFilename(filenameMode, `${epStr}${p.ext}`, srcBaseName);
+        return path.join(orgBase, "Anime", showDir, seasonDir, dstName);
       }
       if (typeof p.absolute === "number") {
-        return path.join(orgBase, "Anime", showDir, `${show} - ${pad4(p.absolute)}${p.ext}`);
+        const dstName = selectOrganizerFilename(filenameMode, `${show} - ${pad4(p.absolute)}${p.ext}`, srcBaseName);
+        return path.join(orgBase, "Anime", showDir, dstName);
       }
-      return path.join(orgBase, "Anime", showDir, `${show}${p.ext}`);
+      const dstName = selectOrganizerFilename(filenameMode, `${show}${p.ext}`, srcBaseName);
+      return path.join(orgBase, "Anime", showDir, dstName);
     }
 
     if (typeof p.season === "number" && typeof p.episode === "number") {
       const seasonDir = `Season ${pad2(p.season)}`;
       const dstDir = path.join(orgBase, "TV", showDir, seasonDir);
-      const fileName = `${show} S${pad2(p.season)}E${pad2(p.episode)}${p.ext}`;
+      const fileName = selectOrganizerFilename(
+        filenameMode,
+        `${show} S${pad2(p.season)}E${pad2(p.episode)}${p.ext}`,
+        srcBaseName,
+      );
       return path.join(dstDir, fileName);
     }
     if (typeof p.absolute === "number") {
       const dstDir = path.join(orgBase, "TV", showDir);
-      const fileName = `${show} - ${pad4(p.absolute)}${p.ext}`;
+      const fileName = selectOrganizerFilename(filenameMode, `${show} - ${pad4(p.absolute)}${p.ext}`, srcBaseName);
       return path.join(dstDir, fileName);
     }
     // TV with no episode info — place directly in the show directory
     const dstDir = path.join(orgBase, "TV", showDir);
-    const fileName = `${show}${p.ext}`;
+    const fileName = selectOrganizerFilename(filenameMode, `${show}${p.ext}`, srcBaseName);
     return path.join(dstDir, fileName);
   }
   return null;
@@ -593,7 +750,7 @@ async function ensureDir(p: string) {
  * @param dst - The absolute path where the symlink should be created.
  * @param dryRun - If `true`, log but do not actually create the symlink.
  */
-async function makeSymlink(src: string, dst: string, dryRun: boolean) {
+export async function makeSymlink(src: string, dst: string, dryRun: boolean, avoidCollision = false) {
   const dstDir = path.dirname(dst);
   await ensureDir(dstDir);
   const relTarget = path.relative(dstDir, src);
@@ -605,6 +762,14 @@ async function makeSymlink(src: string, dst: string, dryRun: boolean) {
         const cur = await fsp.readlink(dst).catch(() => "");
         const resolved = path.resolve(dstDir, cur);
         if (resolved === src) return; // Already correct — skip
+        if (avoidCollision) {
+          console.warn(`[${new Date().toISOString()}][organize] filename collision; keeping existing symlink`, {
+            path: dst,
+            existingTarget: resolved,
+            incomingTarget: src,
+          });
+          return;
+        }
         await fsp.unlink(dst);
       } else {
         // Exists as a regular file/directory — leave it to avoid data loss
@@ -617,6 +782,34 @@ async function makeSymlink(src: string, dst: string, dryRun: boolean) {
   } catch (e) {
     console.error(`[${new Date().toISOString()}][organize] symlink failed`, { src, dst, err: (e as any)?.message });
   }
+}
+
+/**
+ * Returns a deterministic alternative when an organised destination is
+ * already occupied by a different source.  The canonical prefix is kept so
+ * media servers that support versions can group the files, while the source
+ * fingerprint prevents one release from replacing another.
+ */
+export async function resolveCollisionTarget(src: string, dst: string): Promise<string> {
+  const dstDir = path.dirname(dst);
+  const ext = path.extname(dst);
+  const stem = path.basename(dst, ext);
+  const fingerprint = createHash("sha1").update(src).digest("hex").slice(0, 8);
+  let candidate = dst;
+
+  for (let index = 0; index < 100; index += 1) {
+    const st = await fsp.lstat(candidate).catch(() => null);
+    if (!st) return candidate;
+    if (st.isSymbolicLink()) {
+      const current = await fsp.readlink(candidate).catch(() => "");
+      if (path.resolve(path.dirname(candidate), current) === src) return candidate;
+    }
+
+    const suffix = index === 0 ? ` - ${fingerprint}` : ` - ${fingerprint}-${index}`;
+    candidate = path.join(dstDir, `${stem}${suffix}${ext}`);
+  }
+
+  throw new Error(`unable to allocate collision-safe organizer target for ${dst}`);
 }
 
 /**
@@ -748,6 +941,7 @@ async function pruneStaleSymlinks(dir: string): Promise<{ removedLinks: number; 
 export async function organizeOnce(opts?: { dryRun?: boolean; limit?: number }) {
   const dryRun = !!opts?.dryRun;
   const limit = opts?.limit ?? 10000;
+  const expectedVideos = await validationMountPrecheck();
 
   // --- Prune stale symlinks before scanning ---
   const orgBase = config.organizedBase;
@@ -756,24 +950,6 @@ export async function organizeOnce(opts?: { dryRun?: boolean; limit?: number }) 
   const animeDir = path.join(orgBase, "Anime");
   let totalRemovedLinks = 0;
   let totalRemovedDirs = 0;
-
-  for (const dir of [movieDir, tvDir, animeDir]) {
-    try {
-      const st = await fsp.stat(dir);
-      if (st.isDirectory()) {
-        const { removedLinks, removedDirs } = await pruneStaleSymlinks(dir);
-        totalRemovedLinks += removedLinks;
-        totalRemovedDirs += removedDirs;
-      }
-    } catch { /* directory may not exist yet */ }
-  }
-
-  if (totalRemovedLinks > 0 || totalRemovedDirs > 0) {
-    console.log(`[${new Date().toISOString()}][organize] pruned stale content`, {
-      removedSymlinks: totalRemovedLinks,
-      removedEmptyDirs: totalRemovedDirs,
-    });
-  }
 
   // --- Scan mounted providers for video files ---
   const providerBases = config.providers.map((p) => path.join(config.mountBase, p));
@@ -818,6 +994,26 @@ export async function organizeOnce(opts?: { dryRun?: boolean; limit?: number }) 
   }
   console.log(`[${new Date().toISOString()}][organize] scan`, { roots, files: files.length });
 
+  validateOrganizerDiscovery(expectedVideos, files);
+
+  for (const dir of [movieDir, tvDir, animeDir]) {
+    try {
+      const st = await fsp.stat(dir);
+      if (st.isDirectory()) {
+        const { removedLinks, removedDirs } = await pruneStaleSymlinks(dir);
+        totalRemovedLinks += removedLinks;
+        totalRemovedDirs += removedDirs;
+      }
+    } catch { /* directory may not exist yet */ }
+  }
+
+  if (totalRemovedLinks > 0 || totalRemovedDirs > 0) {
+    console.log(`[${new Date().toISOString()}][organize] pruned stale content`, {
+      removedSymlinks: totalRemovedLinks,
+      removedEmptyDirs: totalRemovedDirs,
+    });
+  }
+
   let processed = 0;
   let movieCount = 0;
   let tvCount = 0;
@@ -825,7 +1021,13 @@ export async function organizeOnce(opts?: { dryRun?: boolean; limit?: number }) 
   const unknownSamples: string[] = [];
   for (const src of files) {
     const base = path.basename(src);
-    let parsed = parseFilename(base, src);
+    const structuredIdentity = parseMediaFilename(base, src);
+    const persistedReview = getOrganizerReview(src);
+    if (persistedReview?.decision === "dismissed") {
+      unknownCount++;
+      continue;
+    }
+    let parsed = enrichWithStructuredIdentity(parseFilename(base, src), base, src);
 
     // Enrich parsed results with metadata from external APIs
     if (parsed.type === "movie" && parsed.title) {
@@ -882,15 +1084,27 @@ export async function organizeOnce(opts?: { dryRun?: boolean; limit?: number }) 
       }
     }
 
+    if (persistedReview?.decision === "accepted" && persistedReview.override) {
+      parsed = applyOrganizerReviewOverride(parsed, persistedReview.override, base);
+    }
+
     if (parsed.type === "movie") movieCount++; else if (parsed.type === "tv") tvCount++; else {
       unknownCount++;
       if (unknownSamples.length < 10) unknownSamples.push(src);
     }
 
+    if (structuredIdentity.status !== "matched" && parsed.type === "unknown") {
+      recordOrganizerReview(src, structuredIdentity);
+    }
+
     const dst = computeTarget(parsed, base, src);
     if (!dst) continue;
 
-    await makeSymlink(src, dst, dryRun);
+    // Never replace a different release at the same organised destination.
+    // The suffix is only used on collision, so the existing canonical/original
+    // naming remains unchanged for the common case.
+    const safeDst = dryRun ? dst : await resolveCollisionTarget(src, dst);
+    await makeSymlink(src, safeDst, dryRun, true);
     processed++;
   }
 

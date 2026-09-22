@@ -34,6 +34,42 @@ import { sleep } from "../core/utils";
 
 /** Temporary directory for rclone config and logs. Initialised by mountVirtualDrive. */
 let tmpDir = path.join(os.tmpdir(), "schrodrive");
+const activeRcloneRcPorts = new Map<string, number>();
+
+/** Invalidate one provider path in rclone's VFS directory cache. */
+export async function refreshRcloneMount(provider: string, relativePath: string): Promise<boolean> {
+  const port = activeRcloneRcPorts.get(provider.replace(":", ""));
+  if (!port) return false;
+
+  const refreshPath = async (dir: string): Promise<boolean> => {
+    const response = await fetch(`http://127.0.0.1:${port}/vfs/refresh`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      // rclone's RC parser expects scalar parameters as strings, including
+      // recursive=true, when they are sent as JSON.
+      body: JSON.stringify({ dir, recursive: "true" }),
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!response.ok) return false;
+
+    try {
+      const body = await response.json() as { result?: Record<string, unknown> };
+      const results = Object.values(body.result || {});
+      return results.length === 0 || results.every((value) => value === "OK");
+    } catch {
+      // Older rclone versions may return an empty successful response.
+      return true;
+    }
+  };
+
+  // A newly-created provider directory may not exist in rclone's parent
+  // listing yet. In that case refresh the parent exactly once so the normal
+  // mount scanner can discover it without reducing the global cache TTL.
+  if (await refreshPath(relativePath)) return true;
+  const parentPath = relativePath.split("/").slice(0, -1).join("/");
+  if (!parentPath || parentPath === relativePath) return false;
+  return refreshPath(parentPath);
+}
 
 // ===========================================================================
 // External WebDAV Mount Config
@@ -862,7 +898,7 @@ export async function mountVirtualDrive(): Promise<void> {
     return;
   }
 
-  for (const m of mounts) {
+  for (const [mountIndex, m] of mounts.entries()) {
     // Safe to cleanup the leaf mount path only
     ensureDir(m.path, { cleanupOnStale: true });
     if (!(await testRemote(m.remote, cfg))) {
@@ -883,6 +919,12 @@ export async function mountVirtualDrive(): Promise<void> {
     }
     args.push("--allow-non-empty");
 
+    if (config.mountRcloneRcPort > 0) {
+      const rcPort = config.mountRcloneRcPort + mountIndex;
+      args.push("--rc", `--rc-addr=127.0.0.1:${rcPort}`, "--rc-no-auth");
+      activeRcloneRcPorts.set(m.remote.replace(":", ""), rcPort);
+    }
+
     // Apply user-provided mount options or fall back to configured defaults
     if (config.mountOptions && config.mountOptions.trim()) {
       args.push(...splitArgs(config.mountOptions));
@@ -900,7 +942,7 @@ export async function mountVirtualDrive(): Promise<void> {
     // Prevent rclone from retrying failed downloads endlessly.
     // Without limits, a 503 from the debrid bridge causes rclone's VFS cache to
     // retry in a tight loop, blocking Plex scanner threads in D-state.
-    args.push('--retries', '1');
+    args.push('--retries', '3');
     args.push('--low-level-retries', '3');
 
     // Ownership and permissions presentation for FUSE mount
@@ -928,7 +970,10 @@ export async function mountVirtualDrive(): Promise<void> {
     }
     args.push(`--log-file=${logFile}`);
 
-    args.push("--daemon");
+    // Keep the rclone process attached when RC is enabled. With --daemon the
+    // RC server can remain in the launcher process while the FUSE child owns
+    // the VFS, making vfs/refresh unable to address the mount.
+    if (config.mountRcloneRcPort <= 0) args.push("--daemon");
     console.log(`[${new Date().toISOString()}][mount] rclone ${args.join(" ")}`);
     const p = spawn(config.rclonePath, args, { stdio: "inherit" });
     p.on("error", (e) => {
@@ -1277,6 +1322,7 @@ export function unmountAll(): void {
       cleanupMountPath(m);
     } catch {}
   }
+  activeRcloneRcPorts.clear();
 }
 
 // ===========================================================================
@@ -1475,6 +1521,14 @@ async function attemptRemount(mount: MountTarget, rcloneConfigPath: string): Pro
     }
     args.push("--allow-non-empty");
 
+    const rcKey = mount.remote.replace(":", "");
+    const rcPort = activeRcloneRcPorts.get(rcKey) ||
+      (config.mountRcloneRcPort > 0 ? config.mountRcloneRcPort : 0);
+    if (rcPort > 0) {
+      args.push("--rc", `--rc-addr=127.0.0.1:${rcPort}`, "--rc-no-auth");
+      activeRcloneRcPorts.set(rcKey, rcPort);
+    }
+
     // Apply configured mount options
     if (config.mountOptions && config.mountOptions.trim()) {
       args.push(...splitArgs(config.mountOptions));
@@ -1490,7 +1544,7 @@ async function attemptRemount(mount: MountTarget, rcloneConfigPath: string): Pro
     }
 
     // Prevent rclone from retrying failed downloads endlessly (mirrors main mount logic)
-    args.push('--retries', '1');
+    args.push('--retries', '3');
     args.push('--low-level-retries', '3');
 
     if (!(config.mountDirPerms || config.mountFilePerms)) {
@@ -1505,7 +1559,7 @@ async function attemptRemount(mount: MountTarget, rcloneConfigPath: string): Pro
     args.push(`--log-file=${logFile}`);
   }
 
-  args.push("--daemon");
+  if (config.mountRcloneRcPort <= 0) args.push("--daemon");
 
   console.log(`[${ts()}][mount-health] re-mounting: rclone ${args.join(" ")}`);
 

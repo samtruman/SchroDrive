@@ -127,7 +127,10 @@ export const config = {
   // Mount settings
   mountBase: defaultMountBase,
   rclonePath: process.env.RCLONE_PATH || "rclone",
-  mountOptions: process.env.MOUNT_OPTIONS || "--vfs-cache-mode=full --dir-cache-time=12h --poll-interval=0 --buffer-size=64M",
+  // An explicit MOUNT_OPTIONS value overrides the individual mount settings.
+  // Keep it empty by default so MOUNT_* cache variables are actually honored.
+  mountOptions: process.env.MOUNT_OPTIONS || "",
+  mountRcloneRcPort: Number(process.env.MOUNT_RCLONE_RC_PORT || 0),
   // Mount permissions/ownership
   mountAllowOther: String(process.env.MOUNT_ALLOW_OTHER ?? "true").toLowerCase() === "true",
   mountUid: (() => {
@@ -160,6 +163,11 @@ export const config = {
   tmdbApiKey: process.env.TMDB_API_KEY || "",
   organizedBase: process.env.ORGANIZED_BASE || `${defaultMountBase}/organized`,
   organizerMode: (process.env.ORGANIZER_MODE || "symlink") as "symlink" | "copy" | "move",
+  // Filename policy for the organised view. Canonical preserves the existing
+  // behaviour; original keeps the source release basename in the symlink.
+  organizerFilenameMode: (process.env.ORGANIZER_FILENAME_MODE || "canonical").toLowerCase() === "original"
+    ? "original" as const
+    : "canonical" as const,
   runOrganizerWatch: String(process.env.RUN_ORGANIZER_WATCH ?? "false").toLowerCase() === "true",
   orgScanIntervalSeconds: Number(process.env.ORG_SCAN_INTERVAL_S || 300),
   // --- Media Server Integration ---
