@@ -729,6 +729,12 @@ export function startServer() {
               totalCount += mapped.length;
               send("downloads", { provider: provider.id, type: "download", downloads: mapped, count: mapped.length, total: totalCount, page: pageNum });
             }
+            // A provider with no direct downloads may yield no pages at all.
+            // Emit an explicit empty payload so SSE consumers can leave their
+            // loading state instead of waiting indefinitely for data.
+            if (pageNum === 0) {
+              send("downloads", { provider: provider.id, type: "download", downloads: [], count: 0, total: totalCount, page: 0 });
+            }
           } catch (err: any) {
             send("error", { provider: provider.id, error: err.message });
           }
@@ -802,6 +808,12 @@ export function startServer() {
         }
       }
 
+      // Not every provider implements a direct-download listing. Always
+      // terminate the data stream with an empty payload when nothing was
+      // emitted, so GUI consumers do not remain in their loading state.
+      if (totalCount === 0) {
+        send("downloads", { provider: "", type: "download", downloads: [], count: 0, total: 0, page: 0 });
+      }
       send("done", { message: "All providers fetched", total: totalCount });
       res.end();
     } catch (err: any) {
@@ -1107,12 +1119,32 @@ export function startServer() {
         return res.status(403).json({ ok: false, error: "Access denied" });
       }
       
-      // Check if path exists
-      if (!fs.existsSync(fullPath)) {
+      // FUSE/WebDAV can block while it refreshes a remote directory. Keep
+      // those operations off the event loop and return a bounded error rather
+      // than freezing every API route (including Downloads).
+      const withTimeout = <T>(operation: Promise<T>, label: string): Promise<T> =>
+        Promise.race([
+          operation,
+          new Promise<T>((_resolve, reject) => setTimeout(
+            () => reject(new Error(`Filesystem ${label} timed out`)),
+            15_000,
+          )),
+        ]);
+
+      let stat: fs.Stats;
+      try {
+        stat = await withTimeout(fs.promises.stat(fullPath), "lookup");
+      } catch (err: any) {
+        if (err?.code === "ENOENT") {
+          return res.status(404).json({ ok: false, error: "Path not found", path: safePath });
+        }
+        throw err;
+      }
+
+      // The asynchronous stat above is the existence check as well.
+      if (!stat) {
         return res.status(404).json({ ok: false, error: "Path not found", path: safePath });
       }
-      
-      const stat = fs.statSync(fullPath);
       
       if (stat.isFile()) {
         // Return file metadata (not the file contents)
@@ -1127,11 +1159,11 @@ export function startServer() {
       }
       
       // List directory contents
-      const entries = fs.readdirSync(fullPath, { withFileTypes: true });
-      const items = entries.map((entry) => {
+      const entries = await withTimeout(fs.promises.readdir(fullPath, { withFileTypes: true }), "directory listing");
+      const items = await Promise.all(entries.map(async (entry) => {
         const itemPath = path.join(fullPath, entry.name);
         try {
-          const itemStat = fs.statSync(itemPath);
+          const itemStat = await fs.promises.stat(itemPath);
           return {
             name: entry.name,
             path: path.join(safePath, entry.name),
@@ -1146,7 +1178,7 @@ export function startServer() {
             type: entry.isDirectory() ? "directory" : "file",
           };
         }
-      });
+      }));
       
       // Sort: directories first, then alphabetically by name
       items.sort((a, b) => {
