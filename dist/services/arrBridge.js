@@ -37,6 +37,7 @@ const providers_1 = require("../providers");
 const utils_1 = require("../core/utils");
 const arrBridgeStatus_1 = require("./arrBridgeStatus");
 const arrImportNotifier_1 = require("./arrImportNotifier");
+const mount_1 = require("./mount");
 // ===========================================================================
 // Constants
 // ===========================================================================
@@ -93,7 +94,7 @@ function loadTrackedTorrents() {
     }
 }
 function stateFingerprint(torrent) {
-    return `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.completionOn}|${torrent.mountScanned}|${torrent.contentPath}|${torrent.name}|${torrent.pollAttempts}`;
+    return `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.completionOn}|${torrent.mountScanned}|${torrent.mountRefreshRequested}|${torrent.contentPath}|${torrent.name}|${torrent.pollAttempts}`;
 }
 /**
  * Notify the Arr client only after the provider-backed staging links exist.
@@ -290,6 +291,16 @@ async function pollDebridStatus() {
                 // Don't set to uploading yet — wait for mount scan to find files
                 if (!torrent.mountScanned) {
                     torrent.state = 'stalledDL'; // Signal: ready but waiting for mount
+                    if (!torrent.mountRefreshRequested) {
+                        // The post-add refresh can run before the provider has finished
+                        // materialising the item. Refresh once when the provider itself
+                        // reports completion, then let the existing mount scanner find it.
+                        const refreshed = await (0, mount_1.refreshProviderMountCache)([info.provider]);
+                        torrent.mountRefreshRequested = true;
+                        if (!refreshed) {
+                            console.warn(`${LOG_PREFIX} provider VFS refresh was unavailable for "${torrent.name}"; mount scan will continue without it`);
+                        }
+                    }
                 }
             }
             else if (s === 'error' || s === 'dead' || s === 'failed') {

@@ -384,10 +384,16 @@ async function refreshBridges() {
  * direct .torrent upload. Keeping this operation in the mount service lets
  * every caller use the same post-addition refresh contract.
  */
-async function refreshProviderMountCache() {
+async function refreshProviderMountCache(providerIds) {
     if (config_1.config.mountRcloneRcPort <= 0)
-        return;
+        return false;
+    const providers = providerIds?.length
+        ? config_1.config.providers.filter((provider) => providerIds.includes(provider))
+        : config_1.config.providers;
+    let refreshed = false;
     for (const [providerIndex, providerName] of config_1.config.providers.entries()) {
+        if (!providers.includes(providerName))
+            continue;
         const rcUrl = `http://127.0.0.1:${config_1.config.mountRcloneRcPort + providerIndex}/vfs/refresh`;
         for (const directory of ['/', '/__all__', '/shows']) {
             try {
@@ -399,12 +405,16 @@ async function refreshProviderMountCache() {
                 if (!response.ok) {
                     console.warn(`[${new Date().toISOString()}][mount] provider mount refresh returned HTTP ${response.status} for ${providerName}${directory}`);
                 }
+                else {
+                    refreshed = true;
+                }
             }
             catch (error) {
                 console.warn(`[${new Date().toISOString()}][mount] provider mount refresh failed for ${providerName}${directory}: ${error?.message || String(error)}`);
             }
         }
     }
+    return refreshed;
 }
 /**
  * Returns the active bridge instances for external consumers

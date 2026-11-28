@@ -27,6 +27,7 @@ import type { AddMagnetResult, TorrentInfo, TorrentStatusResult } from '../provi
 import { sanitiseName, base32ToHex } from '../core/utils';
 import { findProviderTorrentWithStatus, shouldPollTorrent, type ProviderInventory } from './arrBridgeStatus';
 import { arrImportTargetForCategory, requestArrDownloadedScan } from './arrImportNotifier';
+import { refreshProviderMountCache } from './mount';
 
 // ===========================================================================
 // Constants
@@ -95,6 +96,8 @@ interface TrackedTorrent {
   pollAttempts: number;
   /** Whether we've already scanned for mount files. */
   mountScanned: boolean;
+  /** Whether the provider VFS was refreshed after it reported completion. */
+  mountRefreshRequested?: boolean;
   /**
    * Whether this torrent was newly materialized by the mount scanner and is
    * therefore eligible for the one-shot Arr import notification.
@@ -154,7 +157,7 @@ function loadTrackedTorrents(): void {
 }
 
 function stateFingerprint(torrent: TrackedTorrent): string {
-  return `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.completionOn}|${torrent.mountScanned}|${torrent.contentPath}|${torrent.name}|${torrent.pollAttempts}`;
+  return `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.completionOn}|${torrent.mountScanned}|${torrent.mountRefreshRequested}|${torrent.contentPath}|${torrent.name}|${torrent.pollAttempts}`;
 }
 
 /**
@@ -360,6 +363,16 @@ export async function pollDebridStatus(): Promise<void> {
         // Don't set to uploading yet — wait for mount scan to find files
         if (!torrent.mountScanned) {
           torrent.state = 'stalledDL'; // Signal: ready but waiting for mount
+          if (!torrent.mountRefreshRequested) {
+            // The post-add refresh can run before the provider has finished
+            // materialising the item. Refresh once when the provider itself
+            // reports completion, then let the existing mount scanner find it.
+            const refreshed = await refreshProviderMountCache([info.provider]);
+            torrent.mountRefreshRequested = true;
+            if (!refreshed) {
+              console.warn(`${LOG_PREFIX} provider VFS refresh was unavailable for "${torrent.name}"; mount scan will continue without it`);
+            }
+          }
         }
       } else if (s === 'error' || s === 'dead' || s === 'failed') {
         torrent.state = 'error';
