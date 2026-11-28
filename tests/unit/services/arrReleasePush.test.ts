@@ -244,6 +244,42 @@ describe("ARR manual release grab", () => {
     })).rejects.toThrow("Radarr non ha restituito la release selezionata");
   });
 
+  test("does not grab a matching release rejected by ARR policy", async () => {
+    config.providerReconciliationRadarrUrl = "http://radarr.test";
+    config.providerReconciliationRadarrApiKey = "fixture-key";
+
+    const rejectedCandidate = {
+      guid: "english-only-guid",
+      title: "Homestead 2024 1080p BluRay",
+      infoHash: "ABCDEF1234567890ABCDEF1234567890ABCDEF12",
+      rejected: true,
+      approved: false,
+      downloadAllowed: true,
+      rejections: ["Italian is wanted, but found English"],
+      movieId: 42,
+    };
+    const requests: Request[] = [];
+    globalThis.fetch = (async (input, init) => {
+      const request = new Request(String(input), init);
+      requests.push(request);
+      if (request.url.endsWith("/api/v3/movie")) {
+        return new Response(JSON.stringify([{ id: 42, tmdbId: 1217690, title: "Homestead" }]), { status: 200 });
+      }
+      return new Response(JSON.stringify([rejectedCandidate]), { status: 200 });
+    }) as typeof fetch;
+
+    await expect(pushReleaseToArr("movie", {
+      magnet: "magnet:?xt=urn:btih:ABCDEF1234567890ABCDEF1234567890ABCDEF12",
+      identity: { tmdbId: 1217690, title: "Homestead", year: 2024 },
+      release: { title: rejectedCandidate.title, infoHash: rejectedCandidate.infoHash },
+    })).rejects.toThrow("Italian is wanted, but found English");
+
+    expect(requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      "GET http://radarr.test/api/v3/movie",
+      "GET http://radarr.test/api/v3/release?movieId=42",
+    ]);
+  });
+
   test("fails clearly when the target ARR API is not configured", async () => {
     config.providerReconciliationRadarrUrl = "";
     config.providerReconciliationRadarrApiKey = "";

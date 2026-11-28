@@ -131,6 +131,23 @@ function releaseMatches(candidate: any, input: ArrReleaseInput | undefined, magn
   return Math.abs(selectedSize - candidateSize) / Math.max(selectedSize, candidateSize) < 0.03;
 }
 
+function releasePolicyRejection(candidate: any): string | undefined {
+  const rejected = candidate?.rejected === true
+    || candidate?.temporarilyRejected === true
+    || candidate?.approved === false
+    || candidate?.downloadAllowed === false;
+  if (!rejected) return undefined;
+
+  const reasons = Array.isArray(candidate?.rejections)
+    ? candidate.rejections.filter((reason: unknown) => typeof reason === "string" && reason.trim())
+    : [];
+  return reasons.length > 0 ? reasons.join("; ") : "la release non è approvata dal profilo ARR";
+}
+
+function acceptedRelease(candidate: any): boolean {
+  return !releasePolicyRejection(candidate);
+}
+
 function findByTmdbId(items: any[], tmdbId: string): any | undefined {
   return (Array.isArray(items) ? items : []).find((item) => String(item?.tmdbId || "") === tmdbId);
 }
@@ -217,10 +234,15 @@ async function findArrRelease(
     const { entity: movie, created } = await ensureArrEntity(route, mediaType, identity);
     const searchEndpoint = `/api/v3/release?movieId=${encodeURIComponent(String(movie.id))}`;
     const releases = await arrGet(route, searchEndpoint);
-    const candidate = (Array.isArray(releases) ? releases : []).find((release) => releaseMatches(release, input, magnet));
-    if (!candidate) {
+    const matching = (Array.isArray(releases) ? releases : []).find((release) => releaseMatches(release, input, magnet));
+    if (!matching) {
       throw new Error(`Radarr non ha restituito la release selezionata per "${title || identity.title}"; ripeti la ricerca manuale in Radarr`);
     }
+    const rejection = releasePolicyRejection(matching);
+    if (rejection || !acceptedRelease(matching)) {
+      throw new Error(`Radarr ha rifiutato la release selezionata per "${title || identity.title}": ${rejection}`);
+    }
+    const candidate = matching;
     return { candidate, searchEndpoint, created };
   }
 
@@ -232,10 +254,15 @@ async function findArrRelease(
 
   const searchEndpoint = `/api/v3/release?seriesId=${encodeURIComponent(String(series.id))}&seasonNumber=${encodeURIComponent(String(season))}`;
   const releases = await arrGet(route, searchEndpoint);
-  const candidate = (Array.isArray(releases) ? releases : []).find((release) => releaseMatches(release, input, magnet));
-  if (!candidate) {
+  const matching = (Array.isArray(releases) ? releases : []).find((release) => releaseMatches(release, input, magnet));
+  if (!matching) {
     throw new Error(`Sonarr non ha restituito la release selezionata per "${title || identity.title}"; ripeti la ricerca manuale in Sonarr`);
   }
+  const rejection = releasePolicyRejection(matching);
+  if (rejection || !acceptedRelease(matching)) {
+    throw new Error(`Sonarr ha rifiutato la release selezionata per "${title || identity.title}": ${rejection}`);
+  }
+  const candidate = matching;
   return { candidate, searchEndpoint, created };
 }
 
