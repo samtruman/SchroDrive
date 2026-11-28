@@ -395,7 +395,7 @@ async function refreshProviderMountCache(providerIds) {
         if (!providers.includes(providerName))
             continue;
         const rcUrl = `http://127.0.0.1:${config_1.config.mountRcloneRcPort + providerIndex}/vfs/refresh`;
-        for (const directory of ['/', '/__all__', '/shows']) {
+        for (const directory of ['/', '/__all__', '/movies', '/shows']) {
             try {
                 const response = await fetch(rcUrl, {
                     method: 'POST',

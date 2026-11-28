@@ -24,13 +24,14 @@ describe("shared mount readiness guard", () => {
 
       await refreshProviderMountCache();
 
-      expect(requests).toHaveLength(3);
+      expect(requests).toHaveLength(4);
       expect(requests.map((request) => request.url)).toEqual([
         "http://127.0.0.1:9200/vfs/refresh",
         "http://127.0.0.1:9200/vfs/refresh",
         "http://127.0.0.1:9200/vfs/refresh",
+        "http://127.0.0.1:9200/vfs/refresh",
       ]);
-      expect(requests.map((request) => request.body.dir)).toEqual(["/", "/__all__", "/shows"]);
+      expect(requests.map((request) => request.body.dir)).toEqual(["/", "/__all__", "/movies", "/shows"]);
       expect(requests.every((request) => request.body.fs === "alldebrid:" && request.body.recursive === "false")).toBe(true);
     } finally {
       config.mountRcloneRcPort = originalPort;

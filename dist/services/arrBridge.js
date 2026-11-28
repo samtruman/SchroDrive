@@ -285,8 +285,20 @@ async function pollDebridStatus() {
             torrent.name = info.name || torrent.name;
             // Map debrid status to qBit state
             const s = info.status.toLowerCase();
-            if (s === 'downloaded' || s === 'seeding' || s === 'finished' ||
-                s === 'cached' || s === 'completed' || info.progress >= 100) {
+            const providerReady = s === 'downloaded' || s === 'seeding' ||
+                s === 'finished' || s === 'cached' || s === 'completed';
+            const providerFinalising = s === 'processing' || s === 'downloading' ||
+                s === 'compressing' || s === 'uploading';
+            // Some providers report downloaded=size before their WebDAV/filesystem
+            // view is ready (AllDebrid does this while finalising). Do not let that
+            // transient 100% value trigger mount refresh, symlink creation or ARR
+            // import. A provider-specific terminal status is authoritative; a raw
+            // 100% value is only accepted when the status is not transitional.
+            const ready = providerReady || (info.progress >= 100 && !providerFinalising);
+            if (!ready && providerFinalising && info.progress >= 100) {
+                torrent.progress = 0.99;
+            }
+            if (ready) {
                 torrent.progress = 1.0;
                 // Don't set to uploading yet — wait for mount scan to find files
                 if (!torrent.mountScanned) {

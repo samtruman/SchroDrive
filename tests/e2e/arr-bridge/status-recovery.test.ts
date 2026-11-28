@@ -94,6 +94,14 @@ test('provider-scoped status distinguishes present, missing and unknown', async 
   expect(stored()).toMatchObject({ state: 'stalledDL', progress: 1, name: 'Direct lookup.mkv' });
 
   listing.mockReturnValue([{ id: 'alldebrid', async getTorrentStatus() {
+    return { status: 'present', torrent: { id: '123', name: 'Finalising.release.mkv', status: 'uploading', progress: 100, bytes: 15450000000 } };
+  } }] as any);
+  await seed({ ...record(), state: 'downloading' });
+  await pollDebridStatus();
+  expect(stored()).toMatchObject({ state: 'downloading', progress: 0.99, name: 'Finalising.release.mkv', mountScanned: false });
+  expect(stored().mountRefreshRequested).not.toBe(true);
+
+  listing.mockReturnValue([{ id: 'alldebrid', async getTorrentStatus() {
     return { status: 'missing' };
   } }] as any);
   await seed({ ...record(), state: 'downloading' });
