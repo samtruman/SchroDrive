@@ -10,7 +10,7 @@ import { refreshProviderMountCache } from '../services/mount';
 async function refreshMountAfterProviderAddition(results: Array<{ success: boolean }>): Promise<void> {
   if (!results.some((result) => result.success)) return;
   try {
-    await refreshProviderMountCache();
+    await refreshProviderMountCache(undefined, undefined, { refreshBridge: true, recursive: true });
   } catch (error: any) {
     // Mount refresh is best-effort: the provider addition remains successful
     // and the next scheduled refresh can recover from a temporary RC outage.

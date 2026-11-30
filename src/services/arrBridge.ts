@@ -234,7 +234,12 @@ async function refreshTorrentMount(torrent: TrackedTorrent, provider: string): P
   mountRefreshInFlight.add(provider);
   try {
     const attempt = torrent.mountRefreshAttempts || 0;
-    const refreshed = await refreshProviderMountCache([provider], mountRefreshDirectories(torrent.name));
+    const initialFullRefresh = attempt === 0;
+    const refreshed = await refreshProviderMountCache(
+      [provider],
+      initialFullRefresh ? undefined : mountRefreshDirectories(torrent.name),
+      { refreshBridge: initialFullRefresh, recursive: initialFullRefresh },
+    );
     const refreshedAt = Date.now();
     lastMountRefreshAt.set(provider, refreshedAt);
     torrent.mountRefreshRequested = true;

@@ -40,6 +40,31 @@ describe("shared mount readiness guard", () => {
     }
   });
 
+  test("supports a one-shot startup-equivalent recursive refresh", async () => {
+    const originalPort = config.mountRcloneRcPort;
+    const originalProviders = config.providers;
+    const originalFetch = globalThis.fetch;
+    const requests: Array<{ url: string; body: any }> = [];
+
+    try {
+      config.mountRcloneRcPort = 9200;
+      config.providers = ["alldebrid"];
+      globalThis.fetch = (async (input, init) => {
+        requests.push({ url: String(input), body: JSON.parse(String(init?.body || "{}")) });
+        return new Response("{}", { status: 200 });
+      }) as typeof fetch;
+
+      await refreshProviderMountCache(undefined, undefined, { recursive: true });
+
+      expect(requests).toHaveLength(1);
+      expect(requests[0].body).toEqual({ fs: "alldebrid:", dir: "/", recursive: "true" });
+    } finally {
+      config.mountRcloneRcPort = originalPort;
+      config.providers = originalProviders;
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   test("ready mountpoint with a responding non-empty filesystem is ready", async () => {
     const result = await evaluateMountReadiness(["/mnt/media"], {
       platform: "linux",
