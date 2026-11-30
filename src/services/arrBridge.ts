@@ -57,6 +57,7 @@ const MOUNT_MATERIALIZATION_TIMEOUT_MS = 15 * 60_000;
  */
 const MOUNT_REFRESH_BACKOFF_MS = [60_000, 120_000, 300_000, 420_000] as const;
 const MOUNT_REFRESH_PROVIDER_MIN_INTERVAL_MS = 60_000;
+const MOUNT_REFRESH_SCHEDULE_VERSION = 2;
 
 /** Maximum time allowed for a real read probe of a newly visible mount file. */
 const MOUNT_READ_PROBE_TIMEOUT_MS = 30_000;
@@ -120,6 +121,8 @@ interface TrackedTorrent {
   mountRefreshLastAttemptAt?: number;
   /** Number of local VFS refresh attempts made for this torrent. */
   mountRefreshAttempts?: number;
+  /** Version of the bounded complete-refresh schedule used for this torrent. */
+  mountRefreshScheduleVersion?: number;
   /** Provider whose mount is waiting for materialisation. */
   mountRefreshProvider?: string;
   /** Earliest time for the next complete mount refresh attempt. */
@@ -184,7 +187,29 @@ function loadTrackedTorrents(): void {
     for (const row of rows) {
       try {
         const torrent = JSON.parse(row.state_json) as TrackedTorrent;
-        if (torrent?.hash && torrent?.magnet && torrent?.name) tracked.set(torrent.hash.toUpperCase(), torrent);
+        if (torrent?.hash && torrent?.magnet && torrent?.name) {
+          // Persisted torrents from the previous policy could already have
+          // exhausted their short/partial retries. Give unfinished items one
+          // clean run through the delayed complete-refresh schedule, while
+          // leaving already materialized torrents untouched.
+          if (
+            torrent.progress >= 1 &&
+            !torrent.mountScanned &&
+            torrent.mountRefreshScheduleVersion !== MOUNT_REFRESH_SCHEDULE_VERSION
+          ) {
+            const now = Date.now();
+            torrent.mountRefreshScheduleVersion = MOUNT_REFRESH_SCHEDULE_VERSION;
+            torrent.mountRefreshAttempts = 0;
+            torrent.mountRefreshLastAttemptAt = undefined;
+            torrent.mountRefreshNextAttemptAt = now + MOUNT_REFRESH_BACKOFF_MS[0];
+            torrent.mountMaterializationStartedAt = now;
+            torrent.mountMaterializationDeadlineAt = now + MOUNT_MATERIALIZATION_TIMEOUT_MS;
+            torrent.mountMaterializationTimedOut = false;
+            persistTrackedTorrent(torrent);
+            console.log(`${LOG_PREFIX} migrated unfinished torrent "${torrent.name}" to delayed complete-refresh schedule`);
+          }
+          tracked.set(torrent.hash.toUpperCase(), torrent);
+        }
       } catch { /* Ignore one malformed record and restore the rest. */ }
     }
     if (rows.length) console.log(`${LOG_PREFIX} Restored ${tracked.size} tracked torrent(s) from SQLite`);
@@ -194,7 +219,7 @@ function loadTrackedTorrents(): void {
 }
 
 function stateFingerprint(torrent: TrackedTorrent): string {
-  return `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.completionOn}|${torrent.mountScanned}|${torrent.mountRefreshRequested}|${torrent.mountRefreshProvider}|${torrent.mountRefreshLastAttemptAt}|${torrent.mountRefreshAttempts}|${torrent.mountRefreshNextAttemptAt}|${torrent.mountMaterializationStartedAt}|${torrent.mountMaterializationDeadlineAt}|${torrent.mountMaterializationTimedOut}|${torrent.contentPath}|${torrent.name}|${torrent.pollAttempts}|${torrent.arrImportRequested}|${torrent.arrImportCommandId}|${torrent.arrImportCommandStatus}|${torrent.arrImportCommandResult}`;
+  return `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.completionOn}|${torrent.mountScanned}|${torrent.mountRefreshRequested}|${torrent.mountRefreshProvider}|${torrent.mountRefreshLastAttemptAt}|${torrent.mountRefreshAttempts}|${torrent.mountRefreshScheduleVersion}|${torrent.mountRefreshNextAttemptAt}|${torrent.mountMaterializationStartedAt}|${torrent.mountMaterializationDeadlineAt}|${torrent.mountMaterializationTimedOut}|${torrent.contentPath}|${torrent.name}|${torrent.pollAttempts}|${torrent.arrImportRequested}|${torrent.arrImportCommandId}|${torrent.arrImportCommandStatus}|${torrent.arrImportCommandResult}`;
 }
 
 export function mountRefreshDirectories(torrentName: string): string[] {
@@ -575,6 +600,7 @@ export async function pollDebridStatus(): Promise<void> {
             torrent.mountMaterializationDeadlineAt = now + MOUNT_MATERIALIZATION_TIMEOUT_MS;
             torrent.mountMaterializationTimedOut = false;
           }
+          torrent.mountRefreshScheduleVersion = MOUNT_REFRESH_SCHEDULE_VERSION;
           ensureMountRefreshSchedule(torrent, now);
           const deadline = torrent.mountMaterializationDeadlineAt || now;
           if (now > deadline && !torrent.mountMaterializationTimedOut) {
