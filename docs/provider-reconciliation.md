@@ -180,20 +180,32 @@ The older generic `REFRESH_LIBRARY_ON_ADD` setting is not the control for this
 path. It must not be used as a substitute for the server-specific settings.
 
 
-### Mount readiness and targeted rclone refresh
+### Mount readiness and bounded targeted rclone refresh
 
-Before submitting a direct file to Radarr or Sonarr, reconciliation requests a
-targeted rclone VFS refresh for the actual parent directory of the provider
-file and then waits for the specific media files to become readable. It does
-not call the global WebDAV
-bridge refresh endpoint, which would reload every provider item for every ARR
-request. Set
+When a provider reports a torrent complete, completion does not guarantee that
+the WebDAV/rclone directory cache already exposes the file. Reconciliation
+therefore requests a targeted rclone VFS refresh for the release and its
+possible `__all__`, `shows`, and `movies` views, then waits for the specific
+media file to become readable before notifying Radarr or Sonarr. It does not
+call the global WebDAV bridge refresh endpoint, which would reload every
+provider item for every ARR request. Set
 `MOUNT_RCLONE_RC_PORT` (for example `5579`) to enable rclone's local RC
 endpoint; the mount process starts it on loopback only.
 The RC refresh invalidates only the relevant mount directory cache. This must
 include nested AllDebrid paths such as `shows/Pack/Pack/file.mkv`; refreshing
 only `shows/Pack` leaves the nested VFS entry stale. Reconciliation then waits
 for the provider files to become readable before submitting the ARR command.
+
+If the first refresh races provider/WebDAV materialisation, the same tracked
+item is retried by the existing mount scanner with bounded backoff rather than
+being dropped or refreshed continuously. There are at most seven local refresh
+attempts per item (`0`, `10`, `20`, `30`, `60`, `120`, and `300` seconds), and
+refreshes for the same provider are globally limited to one per minute. The
+window is local cache invalidation only: it does not re-add the magnet, poll
+the provider more frequently, or perform a full inventory. Once the file is
+readable, the normal staging-symlink and targeted ARR import path continues;
+after the bounded window expires, the item remains persistent and is logged for
+the normal review/retry path.
 
 The readiness paths are built from the provider's returned tree, not blindly
 from the persisted event path. This matters for legacy events whose path may

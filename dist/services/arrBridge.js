@@ -48,12 +48,17 @@ const FAKE_WEBAPI_VERSION = '2.9.3';
 const STATUS_POLL_INTERVAL_MS = 15000;
 /** How often to scan mount paths for completed files (ms). */
 const MOUNT_SCAN_INTERVAL_MS = 10000;
+/** Retry mount materialisation without repeatedly hammering the provider. */
+const MOUNT_REFRESH_BACKOFF_MS = [0, 10000, 20000, 30000, 60000, 120000, 300000];
+const MOUNT_REFRESH_PROVIDER_MIN_INTERVAL_MS = 60000;
 // ===========================================================================
 // State
 // ===========================================================================
 /** All tracked torrents, keyed by uppercase info hash. */
 const tracked = new Map();
 let trackedStateLoaded = false;
+const lastMountRefreshAt = new Map();
+const mountRefreshInFlight = new Set();
 function persistTrackedTorrent(torrent) {
     try {
         (0, db_1.getDb)().prepare(`INSERT INTO arr_tracked_torrents (hash, state_json, updated_at)
@@ -94,7 +99,52 @@ function loadTrackedTorrents() {
     }
 }
 function stateFingerprint(torrent) {
-    return `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.completionOn}|${torrent.mountScanned}|${torrent.mountRefreshRequested}|${torrent.contentPath}|${torrent.name}|${torrent.pollAttempts}`;
+    return `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.completionOn}|${torrent.mountScanned}|${torrent.mountRefreshRequested}|${torrent.mountRefreshProvider}|${torrent.mountRefreshAttempts}|${torrent.mountRefreshNextAttemptAt}|${torrent.contentPath}|${torrent.name}|${torrent.pollAttempts}`;
+}
+function mountRefreshDirectories(torrentName) {
+    // Refresh the release directory as well as its possible provider views.
+    // The release name is a path segment, never an arbitrary path.
+    const segment = torrentName.replace(/[\\/]/g, '_');
+    return [`/__all__/${segment}`, `/shows/${segment}`, `/movies/${segment}`, `/${segment}`];
+}
+function mountRefreshProviderFor(torrent) {
+    return torrent.mountRefreshProvider || torrent.providerResults.find((result) => result.success && result.provider)?.provider;
+}
+function mountRefreshDue(torrent) {
+    const attempts = torrent.mountRefreshAttempts || 0;
+    if (attempts >= MOUNT_REFRESH_BACKOFF_MS.length)
+        return false;
+    return !torrent.mountRefreshNextAttemptAt || Date.now() >= torrent.mountRefreshNextAttemptAt;
+}
+async function refreshTorrentMount(torrent, provider) {
+    if (!mountRefreshDue(torrent))
+        return false;
+    const now = Date.now();
+    const providerNextAllowedAt = (lastMountRefreshAt.get(provider) || 0) + MOUNT_REFRESH_PROVIDER_MIN_INTERVAL_MS;
+    if (now < providerNextAllowedAt) {
+        torrent.mountRefreshNextAttemptAt = providerNextAllowedAt;
+        persistTrackedTorrent(torrent);
+        return false;
+    }
+    if (mountRefreshInFlight.has(provider))
+        return false;
+    mountRefreshInFlight.add(provider);
+    try {
+        const attempt = torrent.mountRefreshAttempts || 0;
+        const refreshed = await (0, mount_1.refreshProviderMountCache)([provider], mountRefreshDirectories(torrent.name));
+        lastMountRefreshAt.set(provider, Date.now());
+        torrent.mountRefreshRequested = true;
+        torrent.mountRefreshProvider = provider;
+        torrent.mountRefreshAttempts = attempt + 1;
+        const nextDelay = MOUNT_REFRESH_BACKOFF_MS[attempt + 1];
+        torrent.mountRefreshNextAttemptAt = nextDelay === undefined ? undefined : Date.now() + nextDelay;
+        persistTrackedTorrent(torrent);
+        console.log(`${LOG_PREFIX} mount materialisation refresh ${attempt + 1}/${MOUNT_REFRESH_BACKOFF_MS.length} for "${torrent.name}"${refreshed ? '' : ' (VFS unavailable)'}`);
+        return refreshed;
+    }
+    finally {
+        mountRefreshInFlight.delete(provider);
+    }
 }
 /**
  * Notify the Arr client only after the provider-backed staging links exist.
@@ -303,16 +353,10 @@ async function pollDebridStatus() {
                 // Don't set to uploading yet — wait for mount scan to find files
                 if (!torrent.mountScanned) {
                     torrent.state = 'stalledDL'; // Signal: ready but waiting for mount
-                    if (!torrent.mountRefreshRequested) {
-                        // The post-add refresh can run before the provider has finished
-                        // materialising the item. Refresh once when the provider itself
-                        // reports completion, then let the existing mount scanner find it.
-                        const refreshed = await (0, mount_1.refreshProviderMountCache)([info.provider]);
-                        torrent.mountRefreshRequested = true;
-                        if (!refreshed) {
-                            console.warn(`${LOG_PREFIX} provider VFS refresh was unavailable for "${torrent.name}"; mount scan will continue without it`);
-                        }
-                    }
+                    // Provider completion can precede WebDAV/rclone materialisation.
+                    // Refresh the specific release now and retry with backoff if the
+                    // mount scanner still cannot see it.
+                    await refreshTorrentMount(torrent, info.provider);
                 }
             }
             else if (s === 'error' || s === 'dead' || s === 'failed') {
@@ -346,6 +390,9 @@ async function scanMountsForCompleted() {
     await ensureDownloadsDir();
     for (const torrent of ready) {
         try {
+            const refreshProvider = mountRefreshProviderFor(torrent);
+            if (refreshProvider)
+                await refreshTorrentMount(torrent, refreshProvider);
             // Search across all provider mount dirs for matching torrent folder
             const providers = config_1.config.providers;
             let foundPath = null;

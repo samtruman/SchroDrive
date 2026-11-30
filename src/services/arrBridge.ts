@@ -43,6 +43,10 @@ const STATUS_POLL_INTERVAL_MS = 15_000;
 /** How often to scan mount paths for completed files (ms). */
 const MOUNT_SCAN_INTERVAL_MS = 10_000;
 
+/** Retry mount materialisation without repeatedly hammering the provider. */
+const MOUNT_REFRESH_BACKOFF_MS = [0, 10_000, 20_000, 30_000, 60_000, 120_000, 300_000];
+const MOUNT_REFRESH_PROVIDER_MIN_INTERVAL_MS = 60_000;
+
 // ===========================================================================
 // Types
 // ===========================================================================
@@ -98,6 +102,12 @@ interface TrackedTorrent {
   mountScanned: boolean;
   /** Whether the provider VFS was refreshed after it reported completion. */
   mountRefreshRequested?: boolean;
+  /** Provider whose mount is waiting for materialisation. */
+  mountRefreshProvider?: string;
+  /** Number of targeted VFS refresh attempts for this torrent. */
+  mountRefreshAttempts?: number;
+  /** Earliest time for the next targeted VFS refresh attempt. */
+  mountRefreshNextAttemptAt?: number;
   /**
    * Whether this torrent was newly materialized by the mount scanner and is
    * therefore eligible for the one-shot Arr import notification.
@@ -123,6 +133,8 @@ interface TrackedTorrent {
 /** All tracked torrents, keyed by uppercase info hash. */
 const tracked = new Map<string, TrackedTorrent>();
 let trackedStateLoaded = false;
+const lastMountRefreshAt = new Map<string, number>();
+const mountRefreshInFlight = new Set<string>();
 
 function persistTrackedTorrent(torrent: TrackedTorrent): void {
   try {
@@ -157,7 +169,54 @@ function loadTrackedTorrents(): void {
 }
 
 function stateFingerprint(torrent: TrackedTorrent): string {
-  return `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.completionOn}|${torrent.mountScanned}|${torrent.mountRefreshRequested}|${torrent.contentPath}|${torrent.name}|${torrent.pollAttempts}`;
+  return `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.completionOn}|${torrent.mountScanned}|${torrent.mountRefreshRequested}|${torrent.mountRefreshProvider}|${torrent.mountRefreshAttempts}|${torrent.mountRefreshNextAttemptAt}|${torrent.contentPath}|${torrent.name}|${torrent.pollAttempts}`;
+}
+
+function mountRefreshDirectories(torrentName: string): string[] {
+  // Refresh the release directory as well as its possible provider views.
+  // The release name is a path segment, never an arbitrary path.
+  const segment = torrentName.replace(/[\\/]/g, '_');
+  return [`/__all__/${segment}`, `/shows/${segment}`, `/movies/${segment}`, `/${segment}`];
+}
+
+function mountRefreshProviderFor(torrent: TrackedTorrent): string | undefined {
+  return torrent.mountRefreshProvider || torrent.providerResults.find((result) => result.success && result.provider)?.provider;
+}
+
+function mountRefreshDue(torrent: TrackedTorrent): boolean {
+  const attempts = torrent.mountRefreshAttempts || 0;
+  if (attempts >= MOUNT_REFRESH_BACKOFF_MS.length) return false;
+  return !torrent.mountRefreshNextAttemptAt || Date.now() >= torrent.mountRefreshNextAttemptAt;
+}
+
+async function refreshTorrentMount(torrent: TrackedTorrent, provider: string): Promise<boolean> {
+  if (!mountRefreshDue(torrent)) return false;
+
+  const now = Date.now();
+  const providerNextAllowedAt = (lastMountRefreshAt.get(provider) || 0) + MOUNT_REFRESH_PROVIDER_MIN_INTERVAL_MS;
+  if (now < providerNextAllowedAt) {
+    torrent.mountRefreshNextAttemptAt = providerNextAllowedAt;
+    persistTrackedTorrent(torrent);
+    return false;
+  }
+
+  if (mountRefreshInFlight.has(provider)) return false;
+  mountRefreshInFlight.add(provider);
+  try {
+    const attempt = torrent.mountRefreshAttempts || 0;
+    const refreshed = await refreshProviderMountCache([provider], mountRefreshDirectories(torrent.name));
+    lastMountRefreshAt.set(provider, Date.now());
+    torrent.mountRefreshRequested = true;
+    torrent.mountRefreshProvider = provider;
+    torrent.mountRefreshAttempts = attempt + 1;
+    const nextDelay = MOUNT_REFRESH_BACKOFF_MS[attempt + 1];
+    torrent.mountRefreshNextAttemptAt = nextDelay === undefined ? undefined : Date.now() + nextDelay;
+    persistTrackedTorrent(torrent);
+    console.log(`${LOG_PREFIX} mount materialisation refresh ${attempt + 1}/${MOUNT_REFRESH_BACKOFF_MS.length} for "${torrent.name}"${refreshed ? '' : ' (VFS unavailable)'}`);
+    return refreshed;
+  } finally {
+    mountRefreshInFlight.delete(provider);
+  }
 }
 
 /**
@@ -375,16 +434,10 @@ export async function pollDebridStatus(): Promise<void> {
         // Don't set to uploading yet — wait for mount scan to find files
         if (!torrent.mountScanned) {
           torrent.state = 'stalledDL'; // Signal: ready but waiting for mount
-          if (!torrent.mountRefreshRequested) {
-            // The post-add refresh can run before the provider has finished
-            // materialising the item. Refresh once when the provider itself
-            // reports completion, then let the existing mount scanner find it.
-            const refreshed = await refreshProviderMountCache([info.provider]);
-            torrent.mountRefreshRequested = true;
-            if (!refreshed) {
-              console.warn(`${LOG_PREFIX} provider VFS refresh was unavailable for "${torrent.name}"; mount scan will continue without it`);
-            }
-          }
+          // Provider completion can precede WebDAV/rclone materialisation.
+          // Refresh the specific release now and retry with backoff if the
+          // mount scanner still cannot see it.
+          await refreshTorrentMount(torrent, info.provider);
         }
       } else if (s === 'error' || s === 'dead' || s === 'failed') {
         torrent.state = 'error';
@@ -419,6 +472,9 @@ export async function scanMountsForCompleted(): Promise<void> {
 
   for (const torrent of ready) {
     try {
+      const refreshProvider = mountRefreshProviderFor(torrent);
+      if (refreshProvider) await refreshTorrentMount(torrent, refreshProvider);
+
       // Search across all provider mount dirs for matching torrent folder
       const providers = config.providers;
       let foundPath: string | null = null;

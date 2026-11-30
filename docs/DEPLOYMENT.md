@@ -188,6 +188,21 @@ backend health endpoint, status API, build identity, and relevant frontend
 routes respond after startup. A build completing successfully is not by itself
 proof that the runtime is ready.
 
+### Provider-to-mount materialisation retries
+
+The ARR bridge treats provider completion and mount visibility as separate
+states. After a provider reports completion it refreshes only the affected
+provider VFS paths and lets the mount scanner retry materialisation with a
+bounded backoff. This is deliberately not a periodic provider refresh loop:
+the provider is not re-added or deep-polled, and a provider receives no more
+than one local VFS refresh per minute. The retry window is seven attempts with
+per-item delays of `0`, `10`, `20`, `30`, `60`, `120`, and `300` seconds. The
+one-minute provider throttle may stretch the wall-clock duration when several
+items complete together.
+The item is persisted while waiting, so a restart does not silently lose the
+event. Once a readable media file appears, the existing staging symlink and
+targeted Sonarr/Radarr import flow proceeds.
+
 During a cold start the container can remain healthy while the provider
 inventory is still being populated. WebDAV `PROPFIND` and rate-limiter log
 messages indicate this phase. The dashboard/API may be slow until the first
