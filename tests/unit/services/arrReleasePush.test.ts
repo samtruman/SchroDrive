@@ -123,7 +123,7 @@ describe("ARR manual release grab", () => {
     expect(result.arrEntityCreated).toBe(true);
   });
 
-  test("uses Sonarr season search then grabs the matching cached release", async () => {
+  test("uses Sonarr episode search then grabs the matching cached release", async () => {
     config.providerReconciliationSonarrUrl = "http://sonarr.test";
     config.providerReconciliationSonarrApiKey = "sonarr-key";
 
@@ -142,6 +142,12 @@ describe("ARR manual release grab", () => {
       if (request.url.endsWith("/api/v3/series")) {
         return new Response(JSON.stringify([{ id: 9, tmdbId: 95396, title: "Slow Horses" }]), { status: 200 });
       }
+      if (request.url.includes("/api/v3/episode?seriesId=9")) {
+        return new Response(JSON.stringify([{ id: 501, seasonNumber: 5, episodeNumber: 1 }]), { status: 200 });
+      }
+      if (request.url.includes("/api/v3/release?episodeId=501")) {
+        return new Response(JSON.stringify([candidate]), { status: 200 });
+      }
       if (request.url.includes("/api/v3/release?seriesId=9&seasonNumber=5")) {
         return new Response(JSON.stringify([candidate]), { status: 200 });
       }
@@ -156,7 +162,8 @@ describe("ARR manual release grab", () => {
 
     expect(requests.map((request) => request.url)).toEqual([
       "http://sonarr.test/api/v3/series",
-      "http://sonarr.test/api/v3/release?seriesId=9&seasonNumber=5",
+      "http://sonarr.test/api/v3/episode?seriesId=9",
+      "http://sonarr.test/api/v3/release?episodeId=501",
       "http://sonarr.test/api/v3/release",
     ]);
   });
@@ -192,6 +199,12 @@ describe("ARR manual release grab", () => {
       if (request.url.endsWith("/api/v3/series") && request.method === "POST") {
         return new Response(JSON.stringify({ id: 9, tmdbId: 95396, tvdbId: 81189, title: "Slow Horses" }), { status: 201 });
       }
+      if (request.url.includes("/api/v3/episode?seriesId=9")) {
+        return new Response(JSON.stringify([{ id: 501, seasonNumber: 5, episodeNumber: 1 }]), { status: 200 });
+      }
+      if (request.url.includes("/api/v3/release?episodeId=501")) {
+        return new Response(JSON.stringify([candidate]), { status: 200 });
+      }
       if (request.url.includes("/api/v3/release?seriesId=9&seasonNumber=5")) {
         return new Response(JSON.stringify([candidate]), { status: 200 });
       }
@@ -210,7 +223,8 @@ describe("ARR manual release grab", () => {
       "GET http://sonarr.test/api/v3/qualityprofile",
       "GET http://sonarr.test/api/v3/rootfolder",
       "POST http://sonarr.test/api/v3/series",
-      "GET http://sonarr.test/api/v3/release?seriesId=9&seasonNumber=5",
+      "GET http://sonarr.test/api/v3/episode?seriesId=9",
+      "GET http://sonarr.test/api/v3/release?episodeId=501",
       "POST http://sonarr.test/api/v3/release",
     ]);
     expect(await requests[4].json()).toEqual(expect.objectContaining({
