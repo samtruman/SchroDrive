@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { config } from "../../../src/core/config";
-import { arrImportTargetForCategory, requestArrDownloadedScan } from "../../../src/services/arrImportNotifier";
+import { arrImportTargetForCategory, getArrCommand, requestArrDownloadedScan } from "../../../src/services/arrImportNotifier";
 
 describe("targeted Arr import notification", () => {
   const original = {
@@ -63,5 +63,23 @@ describe("targeted Arr import notification", () => {
       path: "/downloads/sonarr/Slow.Horses",
       importMode: "Copy",
     });
+  });
+
+  test("reads the Arr command lifecycle state", async () => {
+    config.providerReconciliationSonarrUrl = "http://sonarr.test/";
+    config.providerReconciliationSonarrApiKey = "fixture-key";
+    let request: Request | undefined;
+    globalThis.fetch = (async (input, init) => {
+      request = new Request(String(input), init);
+      return new Response(JSON.stringify({ id: 7, status: "completed", result: "successful" }), { status: 200 });
+    }) as typeof fetch;
+
+    await expect(getArrCommand("sonarr", "7")).resolves.toEqual({
+      commandId: "7",
+      status: "completed",
+      result: "successful",
+    });
+    expect(request?.url).toBe("http://sonarr.test/api/v3/command/7");
+    expect(request?.headers.get("X-Api-Key")).toBe("fixture-key");
   });
 });

@@ -26,7 +26,7 @@ import { registry } from '../providers';
 import type { AddMagnetResult, TorrentInfo, TorrentStatusResult } from '../providers';
 import { sanitiseName, base32ToHex } from '../core/utils';
 import { findProviderTorrentWithStatus, shouldPollTorrent, type ProviderInventory } from './arrBridgeStatus';
-import { arrImportTargetForCategory, requestArrDownloadedScan } from './arrImportNotifier';
+import { arrImportTargetForCategory, getArrCommand, requestArrDownloadedScan } from './arrImportNotifier';
 import { refreshProviderMountCache } from './mount';
 
 // ===========================================================================
@@ -43,9 +43,15 @@ const STATUS_POLL_INTERVAL_MS = 15_000;
 /** How often to scan mount paths for completed files (ms). */
 const MOUNT_SCAN_INTERVAL_MS = 10_000;
 
-/** Retry mount materialisation without repeatedly hammering the provider. */
-const MOUNT_REFRESH_BACKOFF_MS = [0, 10_000, 20_000, 30_000, 60_000, 120_000, 300_000];
+/** Maximum time allowed for a provider-finished item to materialise locally. */
+const MOUNT_MATERIALIZATION_TIMEOUT_MS = 15 * 60_000;
+
+/** Local VFS refresh backoff; it never re-adds or re-queries the provider item. */
+const MOUNT_REFRESH_BACKOFF_MS = [0, 10_000, 20_000, 30_000, 60_000, 120_000, 300_000] as const;
 const MOUNT_REFRESH_PROVIDER_MIN_INTERVAL_MS = 60_000;
+
+/** Maximum time allowed for a real read probe of a newly visible mount file. */
+const MOUNT_READ_PROBE_TIMEOUT_MS = 30_000;
 
 // ===========================================================================
 // Types
@@ -102,12 +108,20 @@ interface TrackedTorrent {
   mountScanned: boolean;
   /** Whether the provider VFS was refreshed after it reported completion. */
   mountRefreshRequested?: boolean;
+  /** Timestamp of the last local VFS refresh attempt. */
+  mountRefreshLastAttemptAt?: number;
+  /** Number of local VFS refresh attempts made for this torrent. */
+  mountRefreshAttempts?: number;
   /** Provider whose mount is waiting for materialisation. */
   mountRefreshProvider?: string;
-  /** Number of targeted VFS refresh attempts for this torrent. */
-  mountRefreshAttempts?: number;
   /** Earliest time for the next targeted VFS refresh attempt. */
   mountRefreshNextAttemptAt?: number;
+  /** When the provider first reported a terminal status. */
+  mountMaterializationStartedAt?: number;
+  /** Deadline for the initial provider-to-mount propagation window. */
+  mountMaterializationDeadlineAt?: number;
+  /** Whether the bounded propagation window expired without a mount match. */
+  mountMaterializationTimedOut?: boolean;
   /**
    * Whether this torrent was newly materialized by the mount scanner and is
    * therefore eligible for the one-shot Arr import notification.
@@ -116,10 +130,13 @@ interface TrackedTorrent {
    * torrents predate the notifier and must not be re-submitted on startup.
    */
   arrImportEligible?: boolean;
-  /** Whether Radarr/Sonarr accepted the targeted import command. */
+  /** Whether Radarr/Sonarr completed the targeted import command. */
   arrImportRequested?: boolean;
   /** Arr command id returned by the targeted import request. */
   arrImportCommandId?: string;
+  /** Last observed Arr command status/result. */
+  arrImportCommandStatus?: string;
+  arrImportCommandResult?: string;
   /** Retry bookkeeping for a temporarily unavailable Arr instance. */
   arrImportAttempts?: number;
   arrImportNextAttemptAt?: number;
@@ -169,7 +186,7 @@ function loadTrackedTorrents(): void {
 }
 
 function stateFingerprint(torrent: TrackedTorrent): string {
-  return `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.completionOn}|${torrent.mountScanned}|${torrent.mountRefreshRequested}|${torrent.mountRefreshProvider}|${torrent.mountRefreshAttempts}|${torrent.mountRefreshNextAttemptAt}|${torrent.contentPath}|${torrent.name}|${torrent.pollAttempts}`;
+  return `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.completionOn}|${torrent.mountScanned}|${torrent.mountRefreshRequested}|${torrent.mountRefreshProvider}|${torrent.mountRefreshLastAttemptAt}|${torrent.mountRefreshAttempts}|${torrent.mountRefreshNextAttemptAt}|${torrent.mountMaterializationStartedAt}|${torrent.mountMaterializationDeadlineAt}|${torrent.mountMaterializationTimedOut}|${torrent.contentPath}|${torrent.name}|${torrent.pollAttempts}|${torrent.arrImportRequested}|${torrent.arrImportCommandId}|${torrent.arrImportCommandStatus}|${torrent.arrImportCommandResult}`;
 }
 
 function mountRefreshDirectories(torrentName: string): string[] {
@@ -185,12 +202,14 @@ function mountRefreshProviderFor(torrent: TrackedTorrent): string | undefined {
 
 function mountRefreshDue(torrent: TrackedTorrent): boolean {
   const attempts = torrent.mountRefreshAttempts || 0;
+  const now = Date.now();
   if (attempts >= MOUNT_REFRESH_BACKOFF_MS.length) return false;
-  return !torrent.mountRefreshNextAttemptAt || Date.now() >= torrent.mountRefreshNextAttemptAt;
+  if (torrent.mountMaterializationDeadlineAt !== undefined && now > torrent.mountMaterializationDeadlineAt) return false;
+  return !torrent.mountRefreshNextAttemptAt || now >= torrent.mountRefreshNextAttemptAt;
 }
 
 async function refreshTorrentMount(torrent: TrackedTorrent, provider: string): Promise<boolean> {
-  if (!mountRefreshDue(torrent)) return false;
+  if (!mountRefreshDue(torrent) || mountRefreshInFlight.has(provider)) return false;
 
   const now = Date.now();
   const providerNextAllowedAt = (lastMountRefreshAt.get(provider) || 0) + MOUNT_REFRESH_PROVIDER_MIN_INTERVAL_MS;
@@ -200,17 +219,18 @@ async function refreshTorrentMount(torrent: TrackedTorrent, provider: string): P
     return false;
   }
 
-  if (mountRefreshInFlight.has(provider)) return false;
   mountRefreshInFlight.add(provider);
   try {
     const attempt = torrent.mountRefreshAttempts || 0;
     const refreshed = await refreshProviderMountCache([provider], mountRefreshDirectories(torrent.name));
-    lastMountRefreshAt.set(provider, Date.now());
+    const refreshedAt = Date.now();
+    lastMountRefreshAt.set(provider, refreshedAt);
     torrent.mountRefreshRequested = true;
     torrent.mountRefreshProvider = provider;
+    torrent.mountRefreshLastAttemptAt = refreshedAt;
     torrent.mountRefreshAttempts = attempt + 1;
     const nextDelay = MOUNT_REFRESH_BACKOFF_MS[attempt + 1];
-    torrent.mountRefreshNextAttemptAt = nextDelay === undefined ? undefined : Date.now() + nextDelay;
+    torrent.mountRefreshNextAttemptAt = nextDelay === undefined ? undefined : refreshedAt + nextDelay;
     persistTrackedTorrent(torrent);
     console.log(`${LOG_PREFIX} mount materialisation refresh ${attempt + 1}/${MOUNT_REFRESH_BACKOFF_MS.length} for "${torrent.name}"${refreshed ? '' : ' (VFS unavailable)'}`);
     return refreshed;
@@ -219,13 +239,30 @@ async function refreshTorrentMount(torrent: TrackedTorrent, provider: string): P
   }
 }
 
+function arrCommandSucceeded(command: { status: string; result?: string }): boolean {
+  const status = command.status.trim().toLowerCase();
+  const result = command.result?.trim().toLowerCase();
+  return status === 'completed' && (!result || ['success', 'successful'].includes(result));
+}
+
+function arrCommandFailed(command: { status: string; result?: string }): boolean {
+  const status = command.status.trim().toLowerCase();
+  const result = command.result?.trim().toLowerCase();
+  return ['failed', 'failure', 'aborted', 'cancelled', 'canceled'].includes(status)
+    || ['failed', 'failure', 'unsuccessful', 'aborted', 'cancelled', 'canceled'].includes(result || '');
+}
+
 /**
  * Notify the Arr client only after the provider-backed staging links exist.
  * This is an Arr API call, not a provider poll, and therefore does not add
  * traffic to AllDebrid. Failed notifications are retried with backoff.
  */
 async function requestTargetedArrImport(torrent: TrackedTorrent): Promise<void> {
-  if (!torrent.arrImportEligible || !torrent.mountScanned || !torrent.contentPath || torrent.arrImportRequested) return;
+  if (!torrent.arrImportEligible || !torrent.mountScanned || !torrent.contentPath) return;
+  // A legacy record may still have arrImportRequested=true after its old
+  // command expired. Allow the scheduled retry once the backoff is due, but
+  // keep already-completed records (no command and no retry timestamp) quiet.
+  if (torrent.arrImportRequested && !torrent.arrImportCommandId && !torrent.arrImportNextAttemptAt) return;
   if (arrImportInFlight.has(torrent.hash)) return;
   if (torrent.arrImportNextAttemptAt && Date.now() < torrent.arrImportNextAttemptAt) return;
 
@@ -236,16 +273,45 @@ async function requestTargetedArrImport(torrent: TrackedTorrent): Promise<void> 
   torrent.arrImportAttempts = (torrent.arrImportAttempts || 0) + 1;
   persistTrackedTorrent(torrent);
   try {
-    const command = await requestArrDownloadedScan(target, torrent.contentPath);
-    torrent.arrImportRequested = true;
+    let command = torrent.arrImportCommandId
+      ? await getArrCommand(target, torrent.arrImportCommandId)
+      : await requestArrDownloadedScan(target, torrent.contentPath);
     torrent.arrImportCommandId = command.commandId;
-    torrent.arrImportError = undefined;
-    torrent.arrImportNextAttemptAt = undefined;
-    persistTrackedTorrent(torrent);
-    console.log(`${LOG_PREFIX} ✅ ${target} targeted import queued for "${torrent.name}" (${command.commandId})`);
+    torrent.arrImportCommandStatus = command.status;
+    torrent.arrImportCommandResult = command.result;
+
+    if (arrCommandSucceeded(command)) {
+      torrent.arrImportRequested = true;
+      torrent.arrImportError = undefined;
+      torrent.arrImportNextAttemptAt = undefined;
+      persistTrackedTorrent(torrent);
+      console.log(`${LOG_PREFIX} ✅ ${target} targeted import completed for "${torrent.name}" (${command.commandId})`);
+    } else if (arrCommandFailed(command)) {
+      const attempts = torrent.arrImportAttempts || 1;
+      torrent.arrImportRequested = false;
+      torrent.arrImportCommandId = undefined;
+      torrent.arrImportCommandStatus = undefined;
+      torrent.arrImportCommandResult = undefined;
+      torrent.arrImportError = `${target} targeted import command ${command.commandId} ended with ${command.status}${command.result ? `/${command.result}` : ''}`;
+      torrent.arrImportNextAttemptAt = Date.now() + Math.min(60_000, 5_000 * (2 ** Math.min(attempts - 1, 4)));
+      persistTrackedTorrent(torrent);
+      console.warn(`${LOG_PREFIX} Arr targeted import failed for "${torrent.name}": ${torrent.arrImportError}`);
+    } else {
+      torrent.arrImportRequested = false;
+      torrent.arrImportError = undefined;
+      torrent.arrImportNextAttemptAt = undefined;
+      persistTrackedTorrent(torrent);
+      console.log(`${LOG_PREFIX} ${target} targeted import still ${command.status} for "${torrent.name}" (${command.commandId})`);
+    }
   } catch (error: any) {
     const attempts = torrent.arrImportAttempts || 1;
-    torrent.arrImportError = error?.message || String(error);
+    const errorMessage = error?.message || String(error);
+    torrent.arrImportError = errorMessage;
+    if (torrent.arrImportCommandId && /HTTP 404\b/.test(errorMessage)) {
+      torrent.arrImportCommandId = undefined;
+      torrent.arrImportCommandStatus = undefined;
+      torrent.arrImportCommandResult = undefined;
+    }
     torrent.arrImportNextAttemptAt = Date.now() + Math.min(60_000, 5_000 * (2 ** Math.min(attempts - 1, 4)));
     persistTrackedTorrent(torrent);
     console.warn(`${LOG_PREFIX} Arr targeted import deferred for "${torrent.name}": ${torrent.arrImportError}`);
@@ -329,6 +395,38 @@ export async function createStableSymlink(sourcePath: string, symlinkPath: strin
   await fsp.mkdir(path.dirname(symlinkPath), { recursive: true });
   try { await fsp.unlink(symlinkPath); } catch { /* does not exist */ }
   await fsp.symlink(path.resolve(sourcePath), symlinkPath);
+}
+
+/**
+ * Verify that the mount has propagated a file far enough to serve bytes, not
+ * merely list its directory entry.  rclone/WebDAV can expose a completed
+ * directory before the provider can resolve the underlying download link.
+ * A one-byte range read is deliberately used: it validates the read path
+ * without downloading the media into local storage.
+ */
+async function probeMountFileReadable(filePath: string): Promise<boolean> {
+  let handle: fsp.FileHandle | undefined;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      (async () => {
+        handle = await fsp.open(filePath, 'r');
+        const buffer = Buffer.alloc(1);
+        const result = await handle.read(buffer, 0, 1, 0);
+        if (result.bytesRead < 1) throw new Error('mount returned no data');
+      })(),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error('read probe timed out')), MOUNT_READ_PROBE_TIMEOUT_MS);
+      }),
+    ]);
+    return true;
+  } catch (error: any) {
+    console.warn(`${LOG_PREFIX} mount read probe failed for "${filePath}": ${error?.message || String(error)}`);
+    return false;
+  } finally {
+    if (timeout) clearTimeout(timeout);
+    try { await handle?.close(); } catch { /* best effort */ }
+  }
 }
 
 // ===========================================================================
@@ -434,10 +532,19 @@ export async function pollDebridStatus(): Promise<void> {
         // Don't set to uploading yet — wait for mount scan to find files
         if (!torrent.mountScanned) {
           torrent.state = 'stalledDL'; // Signal: ready but waiting for mount
-          // Provider completion can precede WebDAV/rclone materialisation.
-          // Refresh the specific release now and retry with backoff if the
-          // mount scanner still cannot see it.
-          await refreshTorrentMount(torrent, info.provider);
+          const now = Date.now();
+          if (!torrent.mountMaterializationStartedAt) {
+            torrent.mountMaterializationStartedAt = now;
+            torrent.mountMaterializationDeadlineAt = now + MOUNT_MATERIALIZATION_TIMEOUT_MS;
+            torrent.mountMaterializationTimedOut = false;
+          }
+          const deadline = torrent.mountMaterializationDeadlineAt || now;
+          if (now > deadline && !torrent.mountMaterializationTimedOut) {
+            torrent.mountMaterializationTimedOut = true;
+            console.error(`${LOG_PREFIX} provider reported "${torrent.name}" complete, but the file was not visible in the mount within ${MOUNT_MATERIALIZATION_TIMEOUT_MS / 60_000} minutes`);
+          } else {
+            await refreshTorrentMount(torrent, info.provider);
+          }
         }
       } else if (s === 'error' || s === 'dead' || s === 'failed') {
         torrent.state = 'error';
@@ -503,6 +610,15 @@ export async function scanMountsForCompleted(): Promise<void> {
       }
 
       if (foundPath && foundFiles.length > 0) {
+        // Directory visibility is not sufficient: the provider/WebDAV layer
+        // may still return no usable download URL. Keep the item in the
+        // bounded materialization loop until at least one real media read
+        // succeeds, and only then notify Sonarr/Radarr.
+        const probeFile = foundFiles.find((file) => file.size > 0) || foundFiles[0];
+        if (!probeFile || !(await probeMountFileReadable(probeFile.path))) {
+          continue;
+        }
+
         // Create symlinks in the downloads staging directory
         const torrentDir = path.join(getDownloadsPath(), torrent.category || '', sanitiseName(torrent.name));
         await fsp.mkdir(torrentDir, { recursive: true });
