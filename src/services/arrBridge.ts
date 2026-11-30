@@ -46,8 +46,16 @@ const MOUNT_SCAN_INTERVAL_MS = 10_000;
 /** Maximum time allowed for a provider-finished item to materialise locally. */
 const MOUNT_MATERIALIZATION_TIMEOUT_MS = 15 * 60_000;
 
-/** Local VFS refresh backoff; it never re-adds or re-queries the provider item. */
-const MOUNT_REFRESH_BACKOFF_MS = [0, 10_000, 20_000, 30_000, 60_000, 120_000, 300_000] as const;
+/**
+ * Full mount refresh schedule after a provider reports completion.
+ *
+ * The first refresh is deliberately delayed: AllDebrid can report a torrent
+ * as finished before its WebDAV listing is visible. Every attempt is a full
+ * bridge + recursive VFS refresh; short targeted refreshes only invalidate
+ * stale parent listings and were both ineffective and unnecessarily noisy.
+ * The offsets are cumulative: +1m, +3m, +8m and +15m from completion.
+ */
+const MOUNT_REFRESH_BACKOFF_MS = [60_000, 120_000, 300_000, 420_000] as const;
 const MOUNT_REFRESH_PROVIDER_MIN_INTERVAL_MS = 60_000;
 
 /** Maximum time allowed for a real read probe of a newly visible mount file. */
@@ -114,7 +122,7 @@ interface TrackedTorrent {
   mountRefreshAttempts?: number;
   /** Provider whose mount is waiting for materialisation. */
   mountRefreshProvider?: string;
-  /** Earliest time for the next targeted VFS refresh attempt. */
+  /** Earliest time for the next complete mount refresh attempt. */
   mountRefreshNextAttemptAt?: number;
   /** When the provider first reported a terminal status. */
   mountMaterializationStartedAt?: number;
@@ -220,6 +228,19 @@ function mountRefreshDue(torrent: TrackedTorrent): boolean {
   return !torrent.mountRefreshNextAttemptAt || now >= torrent.mountRefreshNextAttemptAt;
 }
 
+function ensureMountRefreshSchedule(torrent: TrackedTorrent, now: number): void {
+  if (torrent.mountRefreshNextAttemptAt !== undefined) return;
+
+  const attempts = torrent.mountRefreshAttempts || 0;
+  const delay = MOUNT_REFRESH_BACKOFF_MS[attempts];
+  if (delay === undefined) return;
+
+  // Use the provider completion time when restoring an older persisted item,
+  // so a restart cannot turn the delayed first refresh into an immediate one.
+  const startedAt = torrent.mountMaterializationStartedAt || now;
+  torrent.mountRefreshNextAttemptAt = startedAt + delay;
+}
+
 async function refreshTorrentMount(torrent: TrackedTorrent, provider: string): Promise<boolean> {
   if (!mountRefreshDue(torrent) || mountRefreshInFlight.has(provider)) return false;
 
@@ -234,11 +255,10 @@ async function refreshTorrentMount(torrent: TrackedTorrent, provider: string): P
   mountRefreshInFlight.add(provider);
   try {
     const attempt = torrent.mountRefreshAttempts || 0;
-    const initialFullRefresh = attempt === 0;
     const refreshed = await refreshProviderMountCache(
       [provider],
-      initialFullRefresh ? undefined : mountRefreshDirectories(torrent.name),
-      { refreshBridge: initialFullRefresh, recursive: initialFullRefresh },
+      undefined,
+      { refreshBridge: true, recursive: true },
     );
     const refreshedAt = Date.now();
     lastMountRefreshAt.set(provider, refreshedAt);
@@ -555,6 +575,7 @@ export async function pollDebridStatus(): Promise<void> {
             torrent.mountMaterializationDeadlineAt = now + MOUNT_MATERIALIZATION_TIMEOUT_MS;
             torrent.mountMaterializationTimedOut = false;
           }
+          ensureMountRefreshSchedule(torrent, now);
           const deadline = torrent.mountMaterializationDeadlineAt || now;
           if (now > deadline && !torrent.mountMaterializationTimedOut) {
             torrent.mountMaterializationTimedOut = true;
