@@ -714,6 +714,15 @@ export function computeTarget(
  */
 async function ensureDir(p: string) {
   await fsp.mkdir(p, { recursive: true });
+  // The organiser normally runs as root so it can access provider mounts,
+  // while Sonarr/Radarr use the configured mount UID/GID. Keep newly-created
+  // library directories writable by those ARR processes without hardcoding a
+  // user identity; when the values are not configured, preserve upstream
+  // behaviour.
+  if (config.mountUid !== undefined && config.mountGid !== undefined) {
+    await fsp.chown(p, config.mountUid, config.mountGid);
+    await fsp.chmod(p, 0o775);
+  }
 }
 
 /**

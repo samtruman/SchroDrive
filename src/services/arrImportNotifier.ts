@@ -1,4 +1,5 @@
 import { config } from "../core/config";
+import { HttpArrClient, type ArrRoute, type DirectFileEvent } from "./providerReconciliation";
 
 export type ArrImportTarget = "radarr" | "sonarr";
 
@@ -20,19 +21,42 @@ export function arrImportTargetForCategory(category: string): ArrImportTarget | 
   return undefined;
 }
 
-function routeFor(target: ArrImportTarget): { baseUrl: string; apiKey: string; commandName: string } {
+function routeFor(target: ArrImportTarget): ArrRoute {
   if (target === "radarr") {
     return {
+      kind: "radarr",
       baseUrl: config.providerReconciliationRadarrUrl,
       apiKey: config.providerReconciliationRadarrApiKey,
-      commandName: "DownloadedMoviesScan",
     };
   }
   return {
+    kind: "sonarr",
     baseUrl: config.providerReconciliationSonarrUrl,
     apiKey: config.providerReconciliationSonarrApiKey,
-    commandName: "DownloadedEpisodesScan",
   };
+}
+
+const arrClient = new HttpArrClient();
+
+function eventFor(target: ArrImportTarget, contentPath: string): DirectFileEvent {
+  return {
+    provider: "arr-bridge",
+    providerItemId: contentPath,
+    action: "added",
+    path: contentPath,
+    tree: [],
+    sourceCategory: target === "radarr" ? "Movies" : "Shows",
+    observedAt: new Date().toISOString(),
+    stableDedupeKey: `arr-bridge:${target}:${contentPath}`,
+  };
+}
+
+/** Read the lifecycle state of a command previously submitted to Arr. */
+export async function getArrCommand(
+  target: ArrImportTarget,
+  commandId: string,
+): Promise<ArrImportCommand> {
+  return arrClient.getCommand(routeFor(target), commandId);
 }
 
 /** Ask Arr to scan/import one completed qBittorrent content path. */
@@ -48,33 +72,5 @@ export async function requestArrDownloadedScan(
     throw new Error("Arr targeted import requires an absolute content path");
   }
 
-  const response = await fetch(`${route.baseUrl.replace(/\/$/, "")}/api/v3/command`, {
-    method: "POST",
-    headers: {
-      "X-Api-Key": route.apiKey,
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    },
-    body: JSON.stringify({
-      name: route.commandName,
-      path: contentPath,
-      importMode: "Copy",
-    }),
-  });
-
-  const text = await response.text();
-  let body: { id?: number | string; status?: string; result?: string } = {};
-  if (text.trim()) {
-    try {
-      body = JSON.parse(text) as typeof body;
-    } catch {
-      throw new Error(`${target} targeted import returned invalid JSON`);
-    }
-  }
-  if (!response.ok) throw new Error(`${target} targeted import failed: HTTP ${response.status}`);
-  if (body.id === undefined || body.id === null || String(body.id).trim() === "") {
-    throw new Error(`${target} targeted import response did not include a command id`);
-  }
-
-  return { commandId: String(body.id), status: body.status || "queued", result: body.result };
+  return arrClient.submitScan(route, eventFor(target, contentPath));
 }

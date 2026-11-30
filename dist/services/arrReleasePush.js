@@ -181,6 +181,15 @@ function seasonFromTitle(title) {
         || title.match(/\bSeason\s*0*(\d{1,3})\b/i);
     return match ? Number(match[1]) : undefined;
 }
+function episodeFromTitle(title) {
+    const match = title.match(/\bS0*(\d{1,3})E0*(\d{1,3})\b/i);
+    return match ? { season: Number(match[1]), episode: Number(match[2]) } : undefined;
+}
+async function lookupArrEpisodeId(route, seriesId, season, episode) {
+    const episodes = await arrGet(route, `/api/v3/episode?seriesId=${encodeURIComponent(seriesId)}`);
+    const match = (Array.isArray(episodes) ? episodes : []).find((item) => Number(item?.seasonNumber) === season && Number(item?.episodeNumber) === episode);
+    return Number(match?.id) > 0 ? Number(match.id) : undefined;
+}
 async function findArrRelease(route, mediaType, identity, input, magnet) {
     const tmdbId = String(identity.tmdbId || "").trim();
     const title = String(input?.title || identity.title || "").trim();
@@ -206,8 +215,23 @@ async function findArrRelease(route, mediaType, identity, input, magnet) {
     if (!season) {
         throw new Error("Sonarr richiede stagione/episodio nel titolo della release per eseguire il grab manuale");
     }
-    const searchEndpoint = `/api/v3/release?seriesId=${encodeURIComponent(String(series.id))}&seasonNumber=${encodeURIComponent(String(season))}`;
-    const releases = await arrGet(route, searchEndpoint);
+    const episode = episodeFromTitle(title);
+    let searchEndpoint = `/api/v3/release?seriesId=${encodeURIComponent(String(series.id))}&seasonNumber=${encodeURIComponent(String(season))}`;
+    let releases = [];
+    if (episode && episode.season === season) {
+        const episodeId = await lookupArrEpisodeId(route, String(series.id), episode.season, episode.episode);
+        if (episodeId) {
+            searchEndpoint = `/api/v3/release?episodeId=${encodeURIComponent(String(episodeId))}`;
+            releases = await arrGet(route, searchEndpoint);
+        }
+    }
+    // Older Arr versions or indexers may not support episode-scoped search;
+    // retain the season search as a compatibility fallback.
+    if (!Array.isArray(releases) || !releases.some((release) => releaseMatches(release, input, magnet))) {
+        const seasonEndpoint = `/api/v3/release?seriesId=${encodeURIComponent(String(series.id))}&seasonNumber=${encodeURIComponent(String(season))}`;
+        searchEndpoint = seasonEndpoint;
+        releases = await arrGet(route, seasonEndpoint);
+    }
     const matching = (Array.isArray(releases) ? releases : []).find((release) => releaseMatches(release, input, magnet));
     if (!matching) {
         throw new Error(`Sonarr non ha restituito la release selezionata per "${title || identity.title}"; ripeti la ricerca manuale in Sonarr`);

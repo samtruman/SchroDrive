@@ -94,7 +94,18 @@ function loadTrackedTorrents() {
     }
 }
 function stateFingerprint(torrent) {
-    return `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.completionOn}|${torrent.mountScanned}|${torrent.mountRefreshRequested}|${torrent.contentPath}|${torrent.name}|${torrent.pollAttempts}`;
+    return `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.completionOn}|${torrent.mountScanned}|${torrent.mountRefreshRequested}|${torrent.contentPath}|${torrent.name}|${torrent.pollAttempts}|${torrent.arrImportRequested}|${torrent.arrImportCommandId}|${torrent.arrImportCommandStatus}|${torrent.arrImportCommandResult}`;
+}
+function arrCommandSucceeded(command) {
+    const status = command.status.trim().toLowerCase();
+    const result = command.result?.trim().toLowerCase();
+    return status === 'completed' && (!result || ['success', 'successful'].includes(result));
+}
+function arrCommandFailed(command) {
+    const status = command.status.trim().toLowerCase();
+    const result = command.result?.trim().toLowerCase();
+    return ['failed', 'failure', 'aborted', 'cancelled', 'canceled'].includes(status)
+        || ['failed', 'failure', 'unsuccessful', 'aborted', 'cancelled', 'canceled'].includes(result || '');
 }
 /**
  * Notify the Arr client only after the provider-backed staging links exist.
@@ -102,7 +113,12 @@ function stateFingerprint(torrent) {
  * traffic to AllDebrid. Failed notifications are retried with backoff.
  */
 async function requestTargetedArrImport(torrent) {
-    if (!torrent.arrImportEligible || !torrent.mountScanned || !torrent.contentPath || torrent.arrImportRequested)
+    if (!torrent.arrImportEligible || !torrent.mountScanned || !torrent.contentPath)
+        return;
+    // A legacy record may still have arrImportRequested=true after its old
+    // command expired. Allow the scheduled retry once the backoff is due, but
+    // keep already-completed records (no command and no retry timestamp) quiet.
+    if (torrent.arrImportRequested && !torrent.arrImportCommandId && !torrent.arrImportNextAttemptAt)
         return;
     if (arrImportInFlight.has(torrent.hash))
         return;
@@ -115,17 +131,47 @@ async function requestTargetedArrImport(torrent) {
     torrent.arrImportAttempts = (torrent.arrImportAttempts || 0) + 1;
     persistTrackedTorrent(torrent);
     try {
-        const command = await (0, arrImportNotifier_1.requestArrDownloadedScan)(target, torrent.contentPath);
-        torrent.arrImportRequested = true;
+        let command = torrent.arrImportCommandId
+            ? await (0, arrImportNotifier_1.getArrCommand)(target, torrent.arrImportCommandId)
+            : await (0, arrImportNotifier_1.requestArrDownloadedScan)(target, torrent.contentPath);
         torrent.arrImportCommandId = command.commandId;
-        torrent.arrImportError = undefined;
-        torrent.arrImportNextAttemptAt = undefined;
-        persistTrackedTorrent(torrent);
-        console.log(`${LOG_PREFIX} ✅ ${target} targeted import queued for "${torrent.name}" (${command.commandId})`);
+        torrent.arrImportCommandStatus = command.status;
+        torrent.arrImportCommandResult = command.result;
+        if (arrCommandSucceeded(command)) {
+            torrent.arrImportRequested = true;
+            torrent.arrImportError = undefined;
+            torrent.arrImportNextAttemptAt = undefined;
+            persistTrackedTorrent(torrent);
+            console.log(`${LOG_PREFIX} ✅ ${target} targeted import completed for "${torrent.name}" (${command.commandId})`);
+        }
+        else if (arrCommandFailed(command)) {
+            const attempts = torrent.arrImportAttempts || 1;
+            torrent.arrImportRequested = false;
+            torrent.arrImportCommandId = undefined;
+            torrent.arrImportCommandStatus = undefined;
+            torrent.arrImportCommandResult = undefined;
+            torrent.arrImportError = `${target} targeted import command ${command.commandId} ended with ${command.status}${command.result ? `/${command.result}` : ''}`;
+            torrent.arrImportNextAttemptAt = Date.now() + Math.min(60000, 5000 * (2 ** Math.min(attempts - 1, 4)));
+            persistTrackedTorrent(torrent);
+            console.warn(`${LOG_PREFIX} Arr targeted import failed for "${torrent.name}": ${torrent.arrImportError}`);
+        }
+        else {
+            torrent.arrImportRequested = false;
+            torrent.arrImportError = undefined;
+            torrent.arrImportNextAttemptAt = undefined;
+            persistTrackedTorrent(torrent);
+            console.log(`${LOG_PREFIX} ${target} targeted import still ${command.status} for "${torrent.name}" (${command.commandId})`);
+        }
     }
     catch (error) {
         const attempts = torrent.arrImportAttempts || 1;
-        torrent.arrImportError = error?.message || String(error);
+        const errorMessage = error?.message || String(error);
+        torrent.arrImportError = errorMessage;
+        if (torrent.arrImportCommandId && /HTTP 404\b/.test(errorMessage)) {
+            torrent.arrImportCommandId = undefined;
+            torrent.arrImportCommandStatus = undefined;
+            torrent.arrImportCommandResult = undefined;
+        }
         torrent.arrImportNextAttemptAt = Date.now() + Math.min(60000, 5000 * (2 ** Math.min(attempts - 1, 4)));
         persistTrackedTorrent(torrent);
         console.warn(`${LOG_PREFIX} Arr targeted import deferred for "${torrent.name}": ${torrent.arrImportError}`);

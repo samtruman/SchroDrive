@@ -666,6 +666,15 @@ function computeTarget(p, srcBaseName, srcFullPath) {
  */
 async function ensureDir(p) {
     await fsp.mkdir(p, { recursive: true });
+    // The organiser normally runs as root so it can access provider mounts,
+    // while Sonarr/Radarr use the configured mount UID/GID. Keep newly-created
+    // library directories writable by those ARR processes without hardcoding a
+    // user identity; when the values are not configured, preserve upstream
+    // behaviour.
+    if (config_1.config.mountUid !== undefined && config_1.config.mountGid !== undefined) {
+        await fsp.chown(p, config_1.config.mountUid, config_1.config.mountGid);
+        await fsp.chmod(p, 0o775);
+    }
 }
 /**
  * Creates a relative symlink from `src` to `dst`. If a symlink already
