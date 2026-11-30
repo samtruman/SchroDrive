@@ -69,6 +69,19 @@ describe('ARR bridge symlink paths', () => {
     expect(match?.files.map(file => file.name)).toEqual(['Movie.2026.mkv']);
   });
 
+  test('matches an exact release file nested below a media category root', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'schrodrive-arr-category-root-'));
+    const mount = path.join(root, 'mount');
+    const release = 'Dark.Matter.2024.S01E05.Senza.Mondo.ITA.ENG.1080p.ATVP.WEB-DL.DDP5.1.Atmos.H.264-MeM.GP.mkv';
+    const source = path.join(mount, 'shows', release, release);
+    fs.mkdirSync(path.dirname(source), { recursive: true });
+    fs.writeFileSync(source, 'episode 5');
+
+    const match = await findBestMountMatch(mount, release);
+    expect(match?.path).toBe(path.join(mount, 'shows'));
+    expect(match?.files.map(file => file.name)).toEqual([path.join(release, release)]);
+  });
+
   test('does not let a broader pack win because it contains more files', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'schrodrive-arr-specific-'));
     const mount = path.join(root, 'mount');

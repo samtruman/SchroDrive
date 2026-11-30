@@ -744,6 +744,17 @@ function mountNameScore(target: string, candidate: string): number {
   return target === candidate ? 100000 : -1;
 }
 
+function mountFileScore(target: string, filename: string): number {
+  // A category root such as /shows contains release directories, so the
+  // recursive scanner returns paths like release/file.mkv. The provider item
+  // identity is the release filename itself; compare the basename as well as
+  // the relative path without weakening the exact-match requirement.
+  return Math.max(
+    mountNameScore(target, normaliseMountName(filename)),
+    mountNameScore(target, normaliseMountName(path.basename(filename))),
+  );
+}
+
 /** Resolve a completed torrent to its best mount entry. */
 export async function findBestMountMatch(searchDir: string, torrentName: string): Promise<MountMatch | null> {
   const entries = await fsp.readdir(searchDir, { withFileTypes: true });
@@ -760,7 +771,7 @@ export async function findBestMountMatch(searchDir: string, torrentName: string)
       const discovered = await scanDirRecursive(fullPath);
       if (!discovered.length) continue;
       const directoryScore = mountNameScore(target, candidate);
-      const fileScore = Math.max(...discovered.map(file => mountNameScore(target, normaliseMountName(file.name))));
+      const fileScore = Math.max(...discovered.map(file => mountFileScore(target, file.name)));
       const score = Math.max(directoryScore, fileScore);
       if (score >= 0) directories.push({ path: fullPath, files: discovered, score });
     } else if (entry.isFile() && isVideoFile(entry.name)) {
