@@ -189,11 +189,23 @@ function stateFingerprint(torrent: TrackedTorrent): string {
   return `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.completionOn}|${torrent.mountScanned}|${torrent.mountRefreshRequested}|${torrent.mountRefreshProvider}|${torrent.mountRefreshLastAttemptAt}|${torrent.mountRefreshAttempts}|${torrent.mountRefreshNextAttemptAt}|${torrent.mountMaterializationStartedAt}|${torrent.mountMaterializationDeadlineAt}|${torrent.mountMaterializationTimedOut}|${torrent.contentPath}|${torrent.name}|${torrent.pollAttempts}|${torrent.arrImportRequested}|${torrent.arrImportCommandId}|${torrent.arrImportCommandStatus}|${torrent.arrImportCommandResult}`;
 }
 
-function mountRefreshDirectories(torrentName: string): string[] {
-  // Refresh the release directory as well as its possible provider views.
+export function mountRefreshDirectories(torrentName: string): string[] {
+  // Refresh the parent listings first. New provider files are usually exposed
+  // directly below __all__, movies, or shows; refreshing only the not-yet-
+  // existing release path leaves rclone's cached parent directory untouched.
+  // Keep the release paths too for providers that expose nested release dirs.
   // The release name is a path segment, never an arbitrary path.
   const segment = torrentName.replace(/[\\/]/g, '_');
-  return [`/__all__/${segment}`, `/shows/${segment}`, `/movies/${segment}`, `/${segment}`];
+  return [
+    '/',
+    '/__all__',
+    '/shows',
+    '/movies',
+    `/__all__/${segment}`,
+    `/shows/${segment}`,
+    `/movies/${segment}`,
+    `/${segment}`,
+  ];
 }
 
 function mountRefreshProviderFor(torrent: TrackedTorrent): string | undefined {
