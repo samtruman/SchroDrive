@@ -101,4 +101,34 @@ describe("WebDAV bridge refresh coalescing", () => {
     expect(calls).toBe(2);
     expect(refreshed[0].name).toBe("new");
   });
+
+  test("targeted refresh preserves a ready torrent omitted from the full provider listing", async () => {
+    const providerId = `fixture-webdav-targeted-${Date.now()}`;
+    const provider = {
+      id: providerId,
+      displayName: "Fixture Targeted WebDAV",
+      isConfigured: () => true,
+      isRateLimited: () => false,
+      getWaitTime: () => 0,
+      listTorrents: async () => [],
+      fetchDirectories: async () => [{ id: "old", name: "Old", originalName: "Old", files: [] }],
+      addMagnet: async () => ({ id: "new" }),
+      checkExisting: async () => false,
+      isTorrentDead: () => false,
+      deleteTorrent: async () => {},
+      resolveDownloadUrl: async () => null,
+    } as any;
+    registry.register(provider);
+
+    const bridge = new WebDAVBridge({ provider: providerId, port: 0 });
+    await bridge.refresh();
+    const refreshed = await bridge.refreshTorrent(
+      { id: "new", name: "New.release.mkv", filename: "New.release.mkv" },
+      [{ id: "file-1", name: "New.release.mkv", path: "New.release.mkv", size: 100, selected: true }],
+    );
+
+    expect(refreshed).toBe(true);
+    const directories = await (bridge as any).getDirectories();
+    expect(directories.map((directory: { id: string }) => directory.id)).toEqual(["old", "new"]);
+  });
 });

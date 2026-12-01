@@ -29,7 +29,7 @@ import { sanitiseName } from "../core/utils";
 import { axiosIPv4 } from "../core/httpClient";
 import { rateLimiter } from "../core/rateLimiter";
 import { tokenRotator } from "../core/tokenRotator";
-import { registry } from "../providers";
+import { registry, type TorrentFile, type TorrentInfo } from "../providers";
 import {
   upsertDeadTorrent,
   removeDeadTorrent as removeDeadTorrentFromDb,
@@ -488,6 +488,14 @@ class BridgeCache {
       data: dirs,
       expiresAt: Date.now() + this.listTtlMs,
     };
+  }
+
+  /** Merges targeted directories into the current listing without dropping other torrents. */
+  mergeTorrentList(dirs: VirtualDirectory[]): void {
+    const current = this.getTorrentList() || this.staleTorrentList || [];
+    const merged = new Map(current.map((directory) => [String(directory.id), directory]));
+    for (const directory of dirs) merged.set(String(directory.id), directory);
+    this.setTorrentList([...merged.values()]);
   }
 
   // -------------------------------------------------------------------------
@@ -1160,6 +1168,43 @@ export class WebDAVBridge {
     } finally {
       if (this.directoriesInFlight === refresh) this.directoriesInFlight = null;
     }
+  }
+
+  /**
+   * Adds one provider item to the bridge inventory when the provider's full
+   * status listing has not exposed it yet but its file tree is already ready.
+   */
+  async refreshTorrent(
+    torrent: Pick<TorrentInfo, 'id' | 'name' | 'filename'>,
+    files?: TorrentFile[],
+  ): Promise<boolean> {
+    if (this.directoriesInFlight) await this.directoriesInFlight;
+
+    let directories: VirtualDirectory[] = [];
+    if (files?.length) {
+      const originalName = torrent.filename || torrent.name || String(torrent.id);
+      directories = [{
+        id: String(torrent.id),
+        name: sanitiseName(originalName),
+        originalName,
+        files: files.map((file) => ({
+          id: String(file.id || file.path || file.name),
+          name: file.path || file.name,
+          size: file.size,
+        })),
+      }];
+    } else {
+      const providerImpl = registry.get(this.provider);
+      if (providerImpl?.fetchDirectoriesForIds) {
+        directories = await providerImpl.fetchDirectoriesForIds([torrent]);
+      }
+    }
+
+    if (directories.length === 0) return false;
+    this.cache.mergeTorrentList(directories);
+    this.lastRefresh = new Date().toISOString();
+    log(this.provider, `Targeted torrent refresh completed for ${torrent.id}`);
+    return true;
   }
 
   /**

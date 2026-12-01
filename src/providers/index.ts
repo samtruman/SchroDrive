@@ -211,6 +211,8 @@ export interface DebridProvider {
 
   /** Fetches completed torrents as virtual directories for the WebDAV bridge. */
   fetchDirectories(): Promise<VirtualDirectory[]>;
+  /** Fetches virtual directories for specific provider items omitted by a full listing. */
+  fetchDirectoriesForIds?(torrents: Array<Pick<TorrentInfo, 'id' | 'name' | 'filename'>>): Promise<VirtualDirectory[]>;
   /** Fetches detailed file info for a single torrent (RD only — TB embeds files). */
   fetchTorrentFiles?(torrentId: string): Promise<VirtualFile[]>;
   /** Resolves a direct download URL for a specific file within a torrent. */

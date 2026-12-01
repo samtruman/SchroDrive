@@ -25,6 +25,7 @@ import { spawnSync, spawn } from "child_process";
 import { config, providersSet } from "../core/config";
 import { WebDAVBridge } from "./webdavBridge";
 import type { BridgeStatus } from "./webdavBridge";
+import type { TorrentFile, TorrentInfo } from "../providers";
 import { waitForBridgeReady } from "./cloudLinks/bridge";
 import { sleep } from "../core/utils";
 
@@ -408,6 +409,10 @@ export interface ProviderMountRefreshOptions {
   refreshBridge?: boolean;
   /** Reproduce startup semantics by refreshing the complete VFS tree. */
   recursive?: boolean;
+  /** Provider item that must be merged even if omitted from the full listing. */
+  torrent?: Pick<TorrentInfo, 'id' | 'name' | 'filename'>;
+  /** File tree already verified by the provider readiness check. */
+  torrentFiles?: TorrentFile[];
 }
 
 /**
@@ -435,6 +440,9 @@ export async function refreshProviderMountCache(
       if (!bridge) continue;
       try {
         await bridge.refresh();
+        if (options.torrent) {
+          await bridge.refreshTorrent(options.torrent, options.torrentFiles);
+        }
         refreshed = true;
       } catch (error: any) {
         console.warn(`[${new Date().toISOString()}][mount] provider bridge refresh failed for ${providerName}: ${error?.message || String(error)}`);

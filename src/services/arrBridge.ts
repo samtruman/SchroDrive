@@ -23,7 +23,7 @@ import path from 'path';
 import { config } from '../core/config';
 import { getDb } from '../core/db';
 import { registry } from '../providers';
-import type { AddMagnetResult, TorrentInfo, TorrentStatusResult } from '../providers';
+import type { AddMagnetResult, TorrentFile, TorrentInfo, TorrentStatusResult } from '../providers';
 import { sanitiseName, base32ToHex } from '../core/utils';
 import { findProviderTorrentWithStatus, shouldPollTorrent, type ProviderInventory } from './arrBridgeStatus';
 import { arrImportTargetForCategory, getArrCommand, requestArrDownloadedScan } from './arrImportNotifier';
@@ -238,38 +238,49 @@ async function providerFilesReadyForMount(
   torrent: TrackedTorrent,
   provider: string,
   providerTorrentId?: string,
-): Promise<boolean> {
+): Promise<TorrentFile[] | undefined | null> {
   const providerImpl = registry.get(provider);
-  if (!providerImpl?.isConfigured() || !providerImpl.getTorrentFileTree) return true;
+  if (!providerImpl?.isConfigured() || !providerImpl.getTorrentFileTree) return undefined;
 
   const torrentId = providerTorrentId || torrent.providerResults.find(
     (result) => result.success && result.provider === provider,
   )?.id;
-  if (!torrentId) return false;
+  if (!torrentId) return null;
 
   try {
     const files = await providerImpl.getTorrentFileTree(torrentId);
     const ready = files.some((file) => file.size > 0 && isMediaFile(file.path || file.name));
     if (!ready) {
       console.log(`${LOG_PREFIX} provider file tree not ready for "${torrent.name}"; deferring mount refresh`);
+      return null;
     }
-    return ready;
+    return files;
   } catch (error: any) {
     console.warn(`${LOG_PREFIX} provider file tree check deferred for "${torrent.name}": ${error?.message || String(error)}`);
-    return false;
+    return null;
   }
 }
 
 async function refreshTorrentMount(torrent: TrackedTorrent, provider: string, providerTorrentId?: string): Promise<boolean> {
   if (torrent.mountRefreshRequested || mountRefreshInFlight.has(provider)) return false;
-  if (!(await providerFilesReadyForMount(torrent, provider, providerTorrentId))) return false;
+  const providerFiles = await providerFilesReadyForMount(torrent, provider, providerTorrentId);
+  if (providerFiles === null) return false;
+  const targetId = providerTorrentId || torrent.providerResults.find(
+    (result) => result.success && result.provider === provider,
+  )?.id;
+  if (!targetId) return false;
 
   mountRefreshInFlight.add(provider);
   try {
     const refreshed = await refreshProviderMountCache(
       [provider],
       undefined,
-      { refreshBridge: true, recursive: true },
+      {
+        refreshBridge: true,
+        recursive: true,
+        torrent: { id: targetId, name: torrent.name, filename: torrent.name },
+        torrentFiles: providerFiles,
+      },
     );
     const refreshedAt = Date.now();
     torrent.mountRefreshRequested = true;
