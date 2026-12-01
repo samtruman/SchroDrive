@@ -29,7 +29,7 @@ import { sanitiseName } from "../core/utils";
 import { axiosIPv4 } from "../core/httpClient";
 import { rateLimiter } from "../core/rateLimiter";
 import { tokenRotator } from "../core/tokenRotator";
-import { registry } from "../providers";
+import { registry } from "../providers/registry";
 import {
   upsertDeadTorrent,
   removeDeadTorrent as removeDeadTorrentFromDb,
