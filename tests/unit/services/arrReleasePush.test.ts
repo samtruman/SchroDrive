@@ -225,6 +225,46 @@ describe("ARR manual release grab", () => {
     expect(result.arrEntityCreated).toBe(true);
   });
 
+  test("searches every season in a multi-season pack and grabs it once", async () => {
+    config.providerReconciliationSonarrUrl = "http://sonarr.test";
+    config.providerReconciliationSonarrApiKey = "sonarr-key";
+
+    const candidate = {
+      guid: "ghosts-pack-guid",
+      title: "Ghosts.S04-05.ITA.ENG.1080p.NFRip.AAC.x265-Pir8",
+      infoHash: "ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD",
+      indexerId: 7,
+      protocol: "torrent",
+      seriesId: 9,
+    };
+    const requests: Request[] = [];
+    globalThis.fetch = (async (input, init) => {
+      const request = new Request(String(input), init);
+      requests.push(request);
+      if (request.url.endsWith("/api/v3/series")) {
+        return new Response(JSON.stringify([{ id: 9, tmdbId: 9529, title: "Ghosts" }]), { status: 200 });
+      }
+      if (request.url.includes("seasonNumber=4")) return new Response(JSON.stringify([]), { status: 200 });
+      if (request.url.includes("seasonNumber=5")) return new Response(JSON.stringify([candidate]), { status: 200 });
+      return new Response(JSON.stringify(candidate), { status: 200 });
+    }) as typeof fetch;
+
+    const result = await pushReleaseToArr("tv", {
+      magnet: "magnet:?xt=urn:btih:ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD",
+      identity: { tmdbId: 9529, title: "Ghosts" },
+      release: { title: candidate.title, infoHash: candidate.infoHash },
+    });
+
+    expect(requests.map((request) => request.url)).toEqual([
+      "http://sonarr.test/api/v3/series",
+      "http://sonarr.test/api/v3/release?seriesId=9&seasonNumber=4",
+      "http://sonarr.test/api/v3/release?seriesId=9&seasonNumber=5",
+      "http://sonarr.test/api/v3/release",
+    ]);
+    expect(result.searchEndpoint).toBe("/api/v3/release?seriesId=9&seasonNumber=5");
+    expect(await requests[3].json()).toEqual(candidate);
+  });
+
   test("does not fall back to the RSS push path when the ARR release is not found", async () => {
     config.providerReconciliationRadarrUrl = "http://radarr.test";
     config.providerReconciliationRadarrApiKey = "fixture-key";

@@ -196,10 +196,20 @@ async function ensureArrEntity(route: ArrRoute, mediaType: ArrMediaType, identit
   return { entity: created, created: true };
 }
 
-function seasonFromTitle(title: string): number | undefined {
+function seasonsFromTitle(title: string): number[] {
+  const range = title.match(/\bS0*(\d{1,3})\s*-\s*(?:S)?0*(\d{1,3})\b/i)
+    || title.match(/\bSeason\s*0*(\d{1,3})\s*-\s*(?:Season\s*)?0*(\d{1,3})\b/i);
+  if (range) {
+    const first = Number(range[1]);
+    const last = Number(range[2]);
+    if (last >= first && last - first <= 20) {
+      return Array.from({ length: last - first + 1 }, (_, index) => first + index);
+    }
+  }
+
   const match = title.match(/\bS0*(\d{1,3})(?:E\d{1,3})*\b/i)
     || title.match(/\bSeason\s*0*(\d{1,3})\b/i);
-  return match ? Number(match[1]) : undefined;
+  return match ? [Number(match[1])] : [];
 }
 
 async function findArrRelease(
@@ -225,14 +235,21 @@ async function findArrRelease(
   }
 
   const { entity: series, created } = await ensureArrEntity(route, mediaType, identity);
-  const season = seasonFromTitle(title);
-  if (!season) {
+  const seasons = seasonsFromTitle(title);
+  if (seasons.length === 0) {
     throw new Error("Sonarr richiede stagione/episodio nel titolo della release per eseguire il grab manuale");
   }
 
-  const searchEndpoint = `/api/v3/release?seriesId=${encodeURIComponent(String(series.id))}&seasonNumber=${encodeURIComponent(String(season))}`;
-  const releases = await arrGet(route, searchEndpoint);
-  const candidate = (Array.isArray(releases) ? releases : []).find((release) => releaseMatches(release, input, magnet));
+  const releaseSearches = await Promise.all(seasons.map(async (season) => {
+    const endpoint = `/api/v3/release?seriesId=${encodeURIComponent(String(series.id))}&seasonNumber=${encodeURIComponent(String(season))}`;
+    return { endpoint, releases: await arrGet(route, endpoint) };
+  }));
+  const matchedSearch = releaseSearches.find(({ releases }) =>
+    (Array.isArray(releases) ? releases : []).some((release) => releaseMatches(release, input, magnet)));
+  const searchEndpoint = matchedSearch?.endpoint || releaseSearches.map(({ endpoint }) => endpoint).join(",");
+  const candidate = matchedSearch
+    ? (matchedSearch.releases as any[]).find((release) => releaseMatches(release, input, magnet))
+    : undefined;
   if (!candidate) {
     throw new Error(`Sonarr non ha restituito la release selezionata per "${title || identity.title}"; ripeti la ricerca manuale in Sonarr`);
   }
