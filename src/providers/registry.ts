@@ -124,16 +124,12 @@ class ProviderRegistry {
   ordered(): DebridProvider[] {
     const order = config.providers; // e.g. ['torbox', 'realdebrid']
     const configured = this.configured();
-    const ordered: DebridProvider[] = [];
-    for (const id of order) {
-      const p = configured.find(c => c.id === id);
-      if (p) ordered.push(p);
-    }
-    // Append any configured providers not in the order list
-    for (const p of configured) {
-      if (!ordered.includes(p)) ordered.push(p);
-    }
-    return ordered;
+    // PROVIDERS is the active-provider allowlist, not merely a preference
+    // order. Do not silently append credentials that happen to be persisted
+    // for providers which the deployment has excluded.
+    return order
+      .map(id => configured.find(provider => provider.id === id))
+      .filter((provider): provider is DebridProvider => Boolean(provider));
   }
 
   /**
@@ -191,6 +187,9 @@ class ProviderRegistry {
       try {
         console.log(`[${new Date().toISOString()}][providers] adding magnet to ${p.id}`, { name });
         const result = await p.addMagnet(magnet, name);
+        if (!result?.id || !String(result.id).trim()) {
+          throw new Error(`${p.displayName} returned no provider ID`);
+        }
         console.log(`[${new Date().toISOString()}][providers] ✅ added to ${p.id}`, { id: result.id });
         results.push({ provider: p.id, success: true, result });
         if (infoHash) addKnownMagnet(infoHash, name, p.id);

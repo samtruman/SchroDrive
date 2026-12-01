@@ -41,6 +41,18 @@ afterEach(() => {
     expect(calls[0].url).not.toContain('selectFiles');
   });
 
+  test('reports the provider response when upload returns no magnet ID', async () => {
+    axiosIPv4.post = async (url: string, body: any) => {
+      calls.push({ url, body });
+      return response({ magnets: [{ magnet: 'magnet:?xt=urn:btih:no-id', error: { code: 'MAGNET_TOO_MANY_ACTIVE', message: 'Already have maximum allowed active magnets' } }] });
+    };
+
+    await expect(new AllDebridProvider().addMagnet('magnet:?xt=urn:btih:no-id'))
+      .rejects.toThrow(
+        'AllDebrid upload returned no magnet ID (status=success error=none itemError=Already have maximum allowed active magnets magnets=1 dataKeys=magnets)',
+      );
+  });
+
   test('uses the current upload/file-tree lifecycle for torrent uploads', async () => {
     axiosIPv4.post = async (url: string, body: any) => {
       calls.push({ url, body });
