@@ -735,33 +735,59 @@ function mountFileScore(target: string, filename: string): number {
   );
 }
 
-/** Resolve a completed torrent to its best mount entry. */
-export async function findBestMountMatch(searchDir: string, torrentName: string): Promise<MountMatch | null> {
-  const entries = await fsp.readdir(searchDir, { withFileTypes: true });
-  const target = normaliseMountName(torrentName);
-  if (!target) return null;
-  const directories: MountMatch[] = [];
-  const files: MountMatch[] = [];
+/** Resolve a completed torrent to the exact release entry in a mount tree. */
+async function findExactMountMatch(searchDir: string, target: string): Promise<MountMatch | null> {
+  let entries: fs.Dirent[];
+  try {
+    entries = await fsp.readdir(searchDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
 
+  // Prefer an exact directory/file at the current level. A category root such
+  // as /shows must never win merely because it contains the requested release
+  // somewhere below it; the returned path is the staging boundary and must be
+  // the release itself.
   for (const entry of entries) {
     const fullPath = path.join(searchDir, entry.name);
     const candidate = normaliseMountName(entry.name);
 
-    if (entry.isDirectory()) {
+    if (entry.isDirectory() && mountNameScore(target, candidate) >= 0) {
       const discovered = await scanDirRecursive(fullPath);
-      if (!discovered.length) continue;
-      const directoryScore = mountNameScore(target, candidate);
-      const fileScore = Math.max(...discovered.map(file => mountFileScore(target, file.name)));
-      const score = Math.max(directoryScore, fileScore);
-      if (score >= 0) directories.push({ path: fullPath, files: discovered, score });
-    } else if (entry.isFile() && isVideoFile(entry.name)) {
-      const stat = await fsp.stat(fullPath);
-      const score = mountNameScore(target, candidate);
-      if (score >= 0) files.push({ path: searchDir, files: [{ name: entry.name, size: stat.size, path: fullPath }], score });
+      if (discovered.length > 0) {
+        return { path: fullPath, files: discovered, score: 200000 };
+      }
     }
   }
 
-  return [...directories, ...files].sort((a, b) => b.score - a.score)[0] || null;
+  for (const entry of entries) {
+    if (!entry.isFile() || !isVideoFile(entry.name)) continue;
+    const candidate = normaliseMountName(entry.name);
+    if (mountNameScore(target, candidate) < 0) continue;
+    const fullPath = path.join(searchDir, entry.name);
+    const stat = await fsp.stat(fullPath);
+    return { path: searchDir, files: [{ name: entry.name, size: stat.size, path: fullPath }], score: 150000 };
+  }
+
+  // Only recurse into directories that are not already an exact release. If
+  // an exact release is nested below /shows, return that directory directly
+  // instead of returning /shows with every release under it.
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const candidate = normaliseMountName(entry.name);
+    if (mountNameScore(target, candidate) >= 0) continue;
+    const nested = await findExactMountMatch(path.join(searchDir, entry.name), target);
+    if (nested) return nested;
+  }
+
+  return null;
+}
+
+/** Resolve a completed torrent to its exact release entry in a mount tree. */
+export async function findBestMountMatch(searchDir: string, torrentName: string): Promise<MountMatch | null> {
+  const target = normaliseMountName(torrentName);
+  if (!target) return null;
+  return findExactMountMatch(searchDir, target);
 }
 
 /** Recursively scans a directory for video files. */

@@ -78,8 +78,24 @@ describe('ARR bridge symlink paths', () => {
     fs.writeFileSync(source, 'episode 5');
 
     const match = await findBestMountMatch(mount, release);
-    expect(match?.path).toBe(path.join(mount, 'shows'));
-    expect(match?.files.map(file => file.name)).toEqual([path.join(release, release)]);
+    expect(match?.path).toBe(path.join(mount, 'shows', release));
+    expect(match?.files.map(file => file.name)).toEqual([release]);
+  });
+
+  test('does not use a media category root when the exact release directory exists below it', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'schrodrive-arr-category-release-'));
+    const mount = path.join(root, 'mount');
+    const shows = path.join(mount, 'shows');
+    const release = 'Dark.Matter.2024.S01E08.Giove.ITA.ENG.1080p.ATVP.WEB-DL.DDP5.1.Atmos.H.264-MeM.GP.mkv';
+    fs.mkdirSync(path.join(shows, release), { recursive: true });
+    fs.writeFileSync(path.join(shows, release, release), 'episode 8');
+    fs.mkdirSync(path.join(shows, 'Unrelated.release'), { recursive: true });
+    fs.writeFileSync(path.join(shows, 'Unrelated.release', 'other.mkv'), 'other');
+
+    const match = await findBestMountMatch(mount, release);
+
+    expect(match?.path).toBe(path.join(shows, release));
+    expect(match?.files.map(file => file.name)).toEqual([release]);
   });
 
   test('does not let a broader pack win because it contains more files', async () => {
