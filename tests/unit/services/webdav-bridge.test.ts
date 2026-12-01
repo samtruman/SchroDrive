@@ -64,4 +64,41 @@ describe("WebDAV bridge refresh coalescing", () => {
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(calls).toBe(2);
   });
+
+  test("forced refresh waits for a fresh provider inventory before returning", async () => {
+    const providerId = `fixture-webdav-forced-${Date.now()}`;
+    let listing = "old";
+    let calls = 0;
+    const provider = {
+      id: providerId,
+      displayName: "Fixture Forced WebDAV",
+      isConfigured: () => true,
+      isRateLimited: () => false,
+      getWaitTime: () => 0,
+      listTorrents: async () => [],
+      fetchDirectories: async () => {
+        calls++;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        return [{ id: listing, name: listing, originalName: listing, files: [] }];
+      },
+      addMagnet: async () => ({ id: "fixture" }),
+      checkExisting: async () => false,
+      isTorrentDead: () => false,
+      deleteTorrent: async () => {},
+      resolveDownloadUrl: async () => null,
+    } as any;
+    registry.register(provider);
+
+    const bridge = new WebDAVBridge({ provider: providerId, port: 0 });
+    await (bridge as any).getDirectories();
+    listing = "new";
+
+    const started = Date.now();
+    await bridge.refresh();
+    const refreshed = await (bridge as any).getDirectories();
+
+    expect(Date.now() - started).toBeGreaterThanOrEqual(15);
+    expect(calls).toBe(2);
+    expect(refreshed[0].name).toBe("new");
+  });
 });

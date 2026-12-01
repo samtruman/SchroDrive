@@ -43,21 +43,8 @@ const STATUS_POLL_INTERVAL_MS = 15_000;
 /** How often to scan mount paths for completed files (ms). */
 const MOUNT_SCAN_INTERVAL_MS = 10_000;
 
-/** Maximum time allowed for a provider-finished item to materialise locally. */
-const MOUNT_MATERIALIZATION_TIMEOUT_MS = 15 * 60_000;
-
-/**
- * Full mount refresh schedule after a provider reports completion.
- *
- * The first refresh is deliberately delayed: AllDebrid can report a torrent
- * as finished before its WebDAV listing is visible. Every attempt is a full
- * bridge + recursive VFS refresh; short targeted refreshes only invalidate
- * stale parent listings and were both ineffective and unnecessarily noisy.
- * The offsets are cumulative: +1m, +3m, +8m and +15m from completion.
- */
-const MOUNT_REFRESH_BACKOFF_MS = [60_000, 120_000, 300_000, 420_000] as const;
-const MOUNT_REFRESH_PROVIDER_MIN_INTERVAL_MS = 60_000;
-const MOUNT_REFRESH_SCHEDULE_VERSION = 2;
+/** Version of the one-shot provider-to-mount refresh policy. */
+const MOUNT_REFRESH_POLICY_VERSION = 3;
 
 /** Maximum time allowed for a real read probe of a newly visible mount file. */
 const MOUNT_READ_PROBE_TIMEOUT_MS = 30_000;
@@ -121,17 +108,17 @@ interface TrackedTorrent {
   mountRefreshLastAttemptAt?: number;
   /** Number of local VFS refresh attempts made for this torrent. */
   mountRefreshAttempts?: number;
-  /** Version of the bounded complete-refresh schedule used for this torrent. */
+  /** Legacy persisted refresh-policy version, retained for state migration. */
   mountRefreshScheduleVersion?: number;
   /** Provider whose mount is waiting for materialisation. */
   mountRefreshProvider?: string;
-  /** Earliest time for the next complete mount refresh attempt. */
+  /** Legacy persisted retry timestamp, no longer scheduled. */
   mountRefreshNextAttemptAt?: number;
-  /** When the provider first reported a terminal status. */
+  /** Legacy persisted materialisation timestamp. */
   mountMaterializationStartedAt?: number;
-  /** Deadline for the initial provider-to-mount propagation window. */
+  /** Legacy persisted materialisation deadline. */
   mountMaterializationDeadlineAt?: number;
-  /** Whether the bounded propagation window expired without a mount match. */
+  /** Legacy persisted timeout marker. */
   mountMaterializationTimedOut?: boolean;
   /**
    * Whether this torrent was newly materialized by the mount scanner and is
@@ -161,7 +148,6 @@ interface TrackedTorrent {
 /** All tracked torrents, keyed by uppercase info hash. */
 const tracked = new Map<string, TrackedTorrent>();
 let trackedStateLoaded = false;
-const lastMountRefreshAt = new Map<string, number>();
 const mountRefreshInFlight = new Set<string>();
 
 function persistTrackedTorrent(torrent: TrackedTorrent): void {
@@ -188,25 +174,26 @@ function loadTrackedTorrents(): void {
       try {
         const torrent = JSON.parse(row.state_json) as TrackedTorrent;
         if (torrent?.hash && torrent?.magnet && torrent?.name) {
-          // Persisted torrents from the previous policy could already have
-          // exhausted their short/partial retries. Give unfinished items one
-          // clean run through the delayed complete-refresh schedule, while
-          // leaving already materialized torrents untouched.
+          // Persisted torrents from the previous retry policies may already
+          // have refreshed against a stale bridge/rclone listing. Give every
+          // unfinished item one clean one-shot refresh under the synchronized
+          // bridge -> rclone policy, while leaving materialized torrents alone.
           if (
             torrent.progress >= 1 &&
             !torrent.mountScanned &&
-            torrent.mountRefreshScheduleVersion !== MOUNT_REFRESH_SCHEDULE_VERSION
+            torrent.mountRefreshScheduleVersion !== MOUNT_REFRESH_POLICY_VERSION
           ) {
-            const now = Date.now();
-            torrent.mountRefreshScheduleVersion = MOUNT_REFRESH_SCHEDULE_VERSION;
-            torrent.mountRefreshAttempts = 0;
+            torrent.mountRefreshScheduleVersion = MOUNT_REFRESH_POLICY_VERSION;
+            torrent.mountRefreshRequested = false;
+            torrent.mountRefreshProvider = undefined;
             torrent.mountRefreshLastAttemptAt = undefined;
-            torrent.mountRefreshNextAttemptAt = now + MOUNT_REFRESH_BACKOFF_MS[0];
-            torrent.mountMaterializationStartedAt = now;
-            torrent.mountMaterializationDeadlineAt = now + MOUNT_MATERIALIZATION_TIMEOUT_MS;
+            torrent.mountRefreshAttempts = 0;
+            torrent.mountRefreshNextAttemptAt = undefined;
+            torrent.mountMaterializationStartedAt = undefined;
+            torrent.mountMaterializationDeadlineAt = undefined;
             torrent.mountMaterializationTimedOut = false;
             persistTrackedTorrent(torrent);
-            console.log(`${LOG_PREFIX} migrated unfinished torrent "${torrent.name}" to delayed complete-refresh schedule`);
+            console.log(`${LOG_PREFIX} migrated unfinished torrent "${torrent.name}" to one-shot synchronized refresh`);
           }
           tracked.set(torrent.hash.toUpperCase(), torrent);
         }
@@ -245,56 +232,25 @@ function mountRefreshProviderFor(torrent: TrackedTorrent): string | undefined {
   return torrent.mountRefreshProvider || torrent.providerResults.find((result) => result.success && result.provider)?.provider;
 }
 
-function mountRefreshDue(torrent: TrackedTorrent): boolean {
-  const attempts = torrent.mountRefreshAttempts || 0;
-  const now = Date.now();
-  if (attempts >= MOUNT_REFRESH_BACKOFF_MS.length) return false;
-  if (torrent.mountMaterializationDeadlineAt !== undefined && now > torrent.mountMaterializationDeadlineAt) return false;
-  return !torrent.mountRefreshNextAttemptAt || now >= torrent.mountRefreshNextAttemptAt;
-}
-
-function ensureMountRefreshSchedule(torrent: TrackedTorrent, now: number): void {
-  if (torrent.mountRefreshNextAttemptAt !== undefined) return;
-
-  const attempts = torrent.mountRefreshAttempts || 0;
-  const delay = MOUNT_REFRESH_BACKOFF_MS[attempts];
-  if (delay === undefined) return;
-
-  // Use the provider completion time when restoring an older persisted item,
-  // so a restart cannot turn the delayed first refresh into an immediate one.
-  const startedAt = torrent.mountMaterializationStartedAt || now;
-  torrent.mountRefreshNextAttemptAt = startedAt + delay;
-}
-
 async function refreshTorrentMount(torrent: TrackedTorrent, provider: string): Promise<boolean> {
-  if (!mountRefreshDue(torrent) || mountRefreshInFlight.has(provider)) return false;
-
-  const now = Date.now();
-  const providerNextAllowedAt = (lastMountRefreshAt.get(provider) || 0) + MOUNT_REFRESH_PROVIDER_MIN_INTERVAL_MS;
-  if (now < providerNextAllowedAt) {
-    torrent.mountRefreshNextAttemptAt = providerNextAllowedAt;
-    persistTrackedTorrent(torrent);
-    return false;
-  }
+  if (torrent.mountRefreshRequested || mountRefreshInFlight.has(provider)) return false;
 
   mountRefreshInFlight.add(provider);
   try {
-    const attempt = torrent.mountRefreshAttempts || 0;
     const refreshed = await refreshProviderMountCache(
       [provider],
       undefined,
       { refreshBridge: true, recursive: true },
     );
     const refreshedAt = Date.now();
-    lastMountRefreshAt.set(provider, refreshedAt);
     torrent.mountRefreshRequested = true;
     torrent.mountRefreshProvider = provider;
     torrent.mountRefreshLastAttemptAt = refreshedAt;
-    torrent.mountRefreshAttempts = attempt + 1;
-    const nextDelay = MOUNT_REFRESH_BACKOFF_MS[attempt + 1];
-    torrent.mountRefreshNextAttemptAt = nextDelay === undefined ? undefined : refreshedAt + nextDelay;
+    torrent.mountRefreshAttempts = 1;
+    torrent.mountRefreshScheduleVersion = MOUNT_REFRESH_POLICY_VERSION;
+    torrent.mountRefreshNextAttemptAt = undefined;
     persistTrackedTorrent(torrent);
-    console.log(`${LOG_PREFIX} mount materialisation refresh ${attempt + 1}/${MOUNT_REFRESH_BACKOFF_MS.length} for "${torrent.name}"${refreshed ? '' : ' (VFS unavailable)'}`);
+    console.log(`${LOG_PREFIX} mount materialisation refresh completed for "${torrent.name}"${refreshed ? '' : ' (VFS unavailable)'}`);
     return refreshed;
   } finally {
     mountRefreshInFlight.delete(provider);
@@ -594,19 +550,7 @@ export async function pollDebridStatus(): Promise<void> {
         // Don't set to uploading yet — wait for mount scan to find files
         if (!torrent.mountScanned) {
           torrent.state = 'stalledDL'; // Signal: ready but waiting for mount
-          const now = Date.now();
-          if (!torrent.mountMaterializationStartedAt) {
-            torrent.mountMaterializationStartedAt = now;
-            torrent.mountMaterializationDeadlineAt = now + MOUNT_MATERIALIZATION_TIMEOUT_MS;
-            torrent.mountMaterializationTimedOut = false;
-          }
-          torrent.mountRefreshScheduleVersion = MOUNT_REFRESH_SCHEDULE_VERSION;
-          ensureMountRefreshSchedule(torrent, now);
-          const deadline = torrent.mountMaterializationDeadlineAt || now;
-          if (now > deadline && !torrent.mountMaterializationTimedOut) {
-            torrent.mountMaterializationTimedOut = true;
-            console.error(`${LOG_PREFIX} provider reported "${torrent.name}" complete, but the file was not visible in the mount within ${MOUNT_MATERIALIZATION_TIMEOUT_MS / 60_000} minutes`);
-          } else {
+          if (!torrent.mountRefreshRequested) {
             await refreshTorrentMount(torrent, info.provider);
           }
         }
@@ -644,7 +588,9 @@ export async function scanMountsForCompleted(): Promise<void> {
   for (const torrent of ready) {
     try {
       const refreshProvider = mountRefreshProviderFor(torrent);
-      if (refreshProvider) await refreshTorrentMount(torrent, refreshProvider);
+      if (refreshProvider && !torrent.mountRefreshRequested) {
+        await refreshTorrentMount(torrent, refreshProvider);
+      }
 
       // Search across all provider mount dirs for matching torrent folder
       const providers = config.providers;
@@ -675,9 +621,8 @@ export async function scanMountsForCompleted(): Promise<void> {
 
       if (foundPath && foundFiles.length > 0) {
         // Directory visibility is not sufficient: the provider/WebDAV layer
-        // may still return no usable download URL. Keep the item in the
-        // bounded materialization loop until at least one real media read
-        // succeeds, and only then notify Sonarr/Radarr.
+        // may still return no usable download URL. Require one real media
+        // read before notifying Sonarr/Radarr.
         const probeFile = foundFiles.find((file) => file.size > 0) || foundFiles[0];
         if (!probeFile || !(await probeMountFileReadable(probeFile.path))) {
           continue;

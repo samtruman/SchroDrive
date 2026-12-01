@@ -1141,7 +1141,25 @@ export class WebDAVBridge {
   async refresh(): Promise<void> {
     log(this.provider, "Forcing cache refresh");
     this.cache.clear();
-    await this.getDirectories();
+
+    // A forced refresh is a synchronization barrier for the mount layer.
+    // Do not go through getDirectories(): when a stale persistent inventory
+    // exists it deliberately returns that inventory immediately and refreshes
+    // in the background. That is correct for normal WebDAV reads, but it
+    // would let rclone cache the old directory listing again before the fresh
+    // provider response arrives.
+    if (this.directoriesInFlight) {
+      await this.directoriesInFlight;
+      return;
+    }
+
+    const refresh = this.refreshDirectories();
+    this.directoriesInFlight = refresh;
+    try {
+      await refresh;
+    } finally {
+      if (this.directoriesInFlight === refresh) this.directoriesInFlight = null;
+    }
   }
 
   /**
