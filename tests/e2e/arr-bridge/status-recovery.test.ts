@@ -158,3 +158,38 @@ test('recovered error completes mount discovery with absolute staging links and 
   await pollDebridStatus();
   expect(stored()).toMatchObject({ name: 'Renamed.release.mkv', pollAttempts: 0, state: 'stalledDL' });
 });
+
+test('finished provider status waits for a visible file tree before refreshing the mount', async () => {
+  unavailable = false;
+  silentEmpty = false;
+  authoritativeEmpty = false;
+  let filesReady = false;
+  let fileTreeCalls = 0;
+  const provider = {
+    id: 'alldebrid',
+    isConfigured: () => true,
+    getTorrentFileTree: async () => {
+      fileTreeCalls++;
+      return filesReady ? [{ id: 'file-1', name: 'episode.mkv', path: 'episode.mkv', size: 100, selected: true }] : [];
+    },
+  } as any;
+  const providerLookup = spyOn(registry, 'get').mockImplementation((id: string) => id === 'alldebrid' ? provider : undefined);
+  listing.mockReturnValue([{ id: 'alldebrid', async listTorrentsWithStatus() {
+    return { complete: true, torrents: [{ id: '123', name: 'Delayed.release.mkv', status: 'downloaded', progress: 100, bytes: 100 }] };
+  } }] as any);
+
+  try {
+    await seed({ ...record(), state: 'downloading' });
+    await pollDebridStatus();
+    expect(stored()).toMatchObject({ state: 'stalledDL', progress: 1 });
+    expect(stored().mountRefreshRequested).not.toBe(true);
+    expect(fileTreeCalls).toBe(1);
+
+    filesReady = true;
+    await pollDebridStatus();
+    expect(stored()).toMatchObject({ state: 'stalledDL', progress: 1, mountRefreshRequested: true, mountRefreshAttempts: 1 });
+    expect(fileTreeCalls).toBe(2);
+  } finally {
+    providerLookup.mockRestore();
+  }
+});

@@ -228,12 +228,41 @@ export function mountRefreshDirectories(torrentName: string): string[] {
   ];
 }
 
-function mountRefreshProviderFor(torrent: TrackedTorrent): string | undefined {
-  return torrent.mountRefreshProvider || torrent.providerResults.find((result) => result.success && result.provider)?.provider;
+/**
+ * Provider terminal status is not the same thing as provider file visibility.
+ * AllDebrid can report a completed magnet before its file tree is published
+ * to WebDAV.  Do not invalidate the bridge/rclone caches until the provider
+ * exposes at least one usable media file for the submitted torrent.
+ */
+async function providerFilesReadyForMount(
+  torrent: TrackedTorrent,
+  provider: string,
+  providerTorrentId?: string,
+): Promise<boolean> {
+  const providerImpl = registry.get(provider);
+  if (!providerImpl?.isConfigured() || !providerImpl.getTorrentFileTree) return true;
+
+  const torrentId = providerTorrentId || torrent.providerResults.find(
+    (result) => result.success && result.provider === provider,
+  )?.id;
+  if (!torrentId) return false;
+
+  try {
+    const files = await providerImpl.getTorrentFileTree(torrentId);
+    const ready = files.some((file) => file.size > 0 && isMediaFile(file.path || file.name));
+    if (!ready) {
+      console.log(`${LOG_PREFIX} provider file tree not ready for "${torrent.name}"; deferring mount refresh`);
+    }
+    return ready;
+  } catch (error: any) {
+    console.warn(`${LOG_PREFIX} provider file tree check deferred for "${torrent.name}": ${error?.message || String(error)}`);
+    return false;
+  }
 }
 
-async function refreshTorrentMount(torrent: TrackedTorrent, provider: string): Promise<boolean> {
+async function refreshTorrentMount(torrent: TrackedTorrent, provider: string, providerTorrentId?: string): Promise<boolean> {
   if (torrent.mountRefreshRequested || mountRefreshInFlight.has(provider)) return false;
+  if (!(await providerFilesReadyForMount(torrent, provider, providerTorrentId))) return false;
 
   mountRefreshInFlight.add(provider);
   try {
@@ -551,7 +580,7 @@ export async function pollDebridStatus(): Promise<void> {
         if (!torrent.mountScanned) {
           torrent.state = 'stalledDL'; // Signal: ready but waiting for mount
           if (!torrent.mountRefreshRequested) {
-            await refreshTorrentMount(torrent, info.provider);
+            await refreshTorrentMount(torrent, info.provider, info.id);
           }
         }
       } else if (s === 'error' || s === 'dead' || s === 'failed') {
@@ -587,11 +616,6 @@ export async function scanMountsForCompleted(): Promise<void> {
 
   for (const torrent of ready) {
     try {
-      const refreshProvider = mountRefreshProviderFor(torrent);
-      if (refreshProvider && !torrent.mountRefreshRequested) {
-        await refreshTorrentMount(torrent, refreshProvider);
-      }
-
       // Search across all provider mount dirs for matching torrent folder
       const providers = config.providers;
       let foundPath: string | null = null;

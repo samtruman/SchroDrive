@@ -1961,15 +1961,10 @@ export function startServer() {
       }
 
       const result = await provider.addMagnet(magnet, name);
-      // Direct standalone additions bypass the provider registry, which is
-      // where the regular post-add mount invalidation normally happens.
-      // Invalidate the provider VFS before asking the reconciliation worker
-      // to materialize the identity, otherwise the organizer can only see
-      // the stale directory listing and no symlink is created.
-      await refreshProviderMountCache(undefined, undefined, { refreshBridge: true, recursive: true });
       // Reuse the configured lightweight reconciliation path when available.
       // It is intentionally fire-and-forget: adding the provider item must
-      // not block on mount readiness or turn this endpoint into a poll loop.
+      // not block on provider/WebDAV publication or turn this endpoint into a
+      // provider refresh loop.
       void refreshProviderActivity().catch((error: any) => {
         console.warn(`[${new Date().toISOString()}][api/add/intake] organizer refresh deferred`, error?.message || String(error));
       });
