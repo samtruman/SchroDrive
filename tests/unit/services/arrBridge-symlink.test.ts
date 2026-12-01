@@ -3,7 +3,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { config } from '../../../src/core/config';
-import { createStableSymlink, findBestMountMatch, getDownloadsPath } from '../../../src/services/arrBridge';
+import { createStableSymlink, findBestMountMatch, getDownloadsPath, getProviderSourceSearchDirs } from '../../../src/services/arrBridge';
 
 describe('ARR bridge symlink paths', () => {
   const originalMountBase = config.mountBase;
@@ -23,6 +23,12 @@ describe('ARR bridge symlink paths', () => {
     const customPath = path.join(mountBase, 'shared-downloads');
     config.arrDownloadsPath = customPath;
     expect(getDownloadsPath()).toBe(customPath);
+  });
+
+  test('uses only __all__ as the provider source for ARR discovery', () => {
+    expect(getProviderSourceSearchDirs('/mnt/schrodrive/alldebrid')).toEqual([
+      '/mnt/schrodrive/alldebrid/__all__',
+    ]);
   });
 
   test('keeps the source valid after *arr moves the link and removes staging', async () => {

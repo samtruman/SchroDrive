@@ -65,6 +65,43 @@ describe("shared mount readiness guard", () => {
     }
   });
 
+  test("invalidates each provider view for targeted materialization", async () => {
+    const originalPort = config.mountRcloneRcPort;
+    const originalProviders = config.providers;
+    const originalFetch = globalThis.fetch;
+    const requests: Array<{ body: any }> = [];
+
+    try {
+      config.mountRcloneRcPort = 9200;
+      config.providers = ["alldebrid"];
+      globalThis.fetch = (async (_input, init) => {
+        requests.push({ body: JSON.parse(String(init?.body || "{}")) });
+        return new Response("{}", { status: 200 });
+      }) as typeof fetch;
+
+      await refreshProviderMountCache(["alldebrid"], [
+        "/",
+        "/__all__",
+        "/shows",
+        "/movies",
+        "/__all__/Dark.Matter.S01E09",
+      ]);
+
+      expect(requests.map((request) => request.body.dir)).toEqual([
+        "/",
+        "/__all__",
+        "/shows",
+        "/movies",
+        "/__all__/Dark.Matter.S01E09",
+      ]);
+      expect(requests.every((request) => request.body.recursive === "false")).toBe(true);
+    } finally {
+      config.mountRcloneRcPort = originalPort;
+      config.providers = originalProviders;
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   test("ready mountpoint with a responding non-empty filesystem is ready", async () => {
     const result = await evaluateMountReadiness(["/mnt/media"], {
       platform: "linux",

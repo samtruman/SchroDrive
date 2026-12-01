@@ -274,10 +274,13 @@ async function refreshTorrentMount(torrent: TrackedTorrent, provider: string, pr
   try {
     const refreshed = await refreshProviderMountCache(
       [provider],
-      undefined,
+      mountRefreshDirectories(torrent.name),
       {
         refreshBridge: true,
-        recursive: true,
+        // The provider bridge is rebuilt once, then invalidate each exposed
+        // view explicitly. A recursive refresh of `/` does not reliably
+        // invalidate rclone's cached `__all__`/`shows`/`movies` children.
+        recursive: false,
         torrent: { id: targetId, name: torrent.name, filename: torrent.name },
         torrentFiles: providerFiles,
       },
@@ -645,10 +648,13 @@ export async function scanMountsForCompleted(): Promise<void> {
 
       for (const providerId of providers) {
         const providerRoot = path.join(config.mountBase, providerId);
-        const allDir = path.join(providerRoot, '__all__');
 
-        // Check __all__ directory first (Zurg-style layout)
-        const searchDirs = [allDir, providerRoot];
+        // __all__ is the only provider source for ARR imports.  The /shows
+        // and /movies trees are organized views for media servers, not
+        // authoritative provider storage; falling back to providerRoot can
+        // therefore create a final link to an organizer view and bypass the
+        // canonical source contract.
+        const searchDirs = getProviderSourceSearchDirs(providerRoot);
 
         for (const searchDir of searchDirs) {
           try {
@@ -711,6 +717,11 @@ export async function scanMountsForCompleted(): Promise<void> {
   // Arr polls qBittorrent-compatible state and imports from contentPath. Do
   // not invoke SchroDrive's standalone organizer here: Radarr/Sonarr own the
   // final library folder and must decide its canonical path first.
+}
+
+/** Return only the authoritative provider source tree for ARR discovery. */
+export function getProviderSourceSearchDirs(providerRoot: string): string[] {
+  return [path.join(providerRoot, '__all__')];
 }
 
 type MountMatch = {
