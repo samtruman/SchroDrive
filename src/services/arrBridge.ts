@@ -63,6 +63,8 @@ interface TrackedTorrent {
   hash: string;
   /** Human-readable name (from *arr or extracted from magnet). */
   name: string;
+  /** Immutable release name selected by *arr or the magnet. */
+  requestedName?: string;
   /** Original magnet URI. */
   magnet: string;
   /** Current qBit-compatible state. */
@@ -399,6 +401,8 @@ export async function scanMountsForCompleted(): Promise<void> {
       let foundPath: string | null = null;
       let foundFiles: Array<{ name: string; size: number; path: string }> = [];
 
+      const releaseName = torrent.requestedName || torrent.name;
+
       for (const providerId of providers) {
         const providerRoot = path.join(config.mountBase, providerId);
         const allDir = path.join(providerRoot, '__all__');
@@ -408,7 +412,10 @@ export async function scanMountsForCompleted(): Promise<void> {
 
         for (const searchDir of searchDirs) {
           try {
-            const match = await findBestMountMatch(searchDir, torrent.name);
+            // ARR downloads must never be satisfied by a merely similar
+            // release already visible in __all__. A fuzzy match can make a
+            // new release import the old release for the same episode.
+            const match = await findBestMountMatch(searchDir, releaseName, { exactRelease: true });
             if (match) {
               foundPath = match.path;
               foundFiles = match.files;
@@ -423,7 +430,7 @@ export async function scanMountsForCompleted(): Promise<void> {
 
       if (foundPath && foundFiles.length > 0) {
         // Create symlinks in the downloads staging directory
-        const torrentDir = path.join(getDownloadsPath(), torrent.category || '', sanitiseName(torrent.name));
+        const torrentDir = path.join(getDownloadsPath(), torrent.category || '', sanitiseName(releaseName));
         await fsp.mkdir(torrentDir, { recursive: true });
 
         for (const file of foundFiles) {
@@ -547,7 +554,11 @@ function mountNameScore(target: string, candidate: string): number {
 }
 
 /** Resolve a completed torrent to its best mount entry. */
-export async function findBestMountMatch(searchDir: string, torrentName: string): Promise<MountMatch | null> {
+export async function findBestMountMatch(
+  searchDir: string,
+  torrentName: string,
+  options: { exactRelease?: boolean } = {},
+): Promise<MountMatch | null> {
   const entries = await fsp.readdir(searchDir, { withFileTypes: true });
   const target = normaliseMountName(torrentName);
   if (!target) return null;
@@ -561,6 +572,9 @@ export async function findBestMountMatch(searchDir: string, torrentName: string)
     if (entry.isDirectory()) {
       const discovered = await scanDirRecursive(fullPath);
       if (!discovered.length) continue;
+      const exactDirectory = target === candidate;
+      const exactFile = discovered.some(file => target === normaliseMountName(file.name));
+      if (options.exactRelease && !exactDirectory && !exactFile) continue;
       const directoryScore = mountNameScore(target, candidate);
       const fileScore = Math.max(...discovered.map(file => mountNameScore(target, normaliseMountName(file.name))));
       const score = Math.max(directoryScore, fileScore);
@@ -568,7 +582,9 @@ export async function findBestMountMatch(searchDir: string, torrentName: string)
     } else if (entry.isFile() && isVideoFile(entry.name)) {
       const stat = await fsp.stat(fullPath);
       const score = mountNameScore(target, candidate);
-      if (score >= 0) files.push({ path: searchDir, files: [{ name: entry.name, size: stat.size, path: fullPath }], score });
+      if (score >= 0 && (!options.exactRelease || target === candidate)) {
+        files.push({ path: searchDir, files: [{ name: entry.name, size: stat.size, path: fullPath }], score });
+      }
     }
   }
 
@@ -766,6 +782,7 @@ async function handleAddTorrent(req: Request, res: Response): Promise<void> {
       const torrent: TrackedTorrent = {
         hash,
         name,
+        requestedName: name,
         magnet,
         state: 'downloading',
         progress: 0,

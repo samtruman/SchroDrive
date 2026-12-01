@@ -99,6 +99,21 @@ describe('ARR bridge symlink paths', () => {
     expect(match).toBeNull();
   });
 
+  test('strict ARR matching never reuses a different release for the same episode', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'schrodrive-arr-strict-release-'));
+    const mount = path.join(root, 'mount');
+    const oldRelease = path.join(mount, 'MobLand.S02E10.The.Queen.is.Dead.1080p.PMTP.WEB-DL.DDP5.1.ENG.Atmos.ITA.H264-TBK.mkv');
+    fs.mkdirSync(oldRelease, { recursive: true });
+    fs.writeFileSync(path.join(oldRelease, path.basename(oldRelease)), 'old release');
+
+    const match = await findBestMountMatch(
+      mount,
+      'MobLand.S02E10.The.Queen.is.Dead.Real.Repack.ITA.ENG.1080p.AMZN.WEB-DL.DDP5.1.H.264-MeM.GP.mkv',
+      { exactRelease: true },
+    );
+    expect(match).toBeNull();
+  });
+
   test('does not match an empty torrent name', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'schrodrive-arr-empty-'));
     fs.writeFileSync(path.join(root, 'unrelated.mkv'), 'media');
