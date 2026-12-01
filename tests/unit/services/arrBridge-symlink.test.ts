@@ -44,6 +44,19 @@ describe('ARR bridge symlink paths', () => {
     expect(fs.readFileSync(importedPath, 'utf8')).toBe('media');
   });
 
+  test('makes the shared staging parent writable for the *arr user', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'schrodrive-arr-permissions-'));
+    const sourcePath = path.join(root, 'mount', 'provider', 'episode.mkv');
+    const stagingPath = path.join(root, 'downloads', 'sonarr', 'release', 'episode.mkv');
+
+    fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
+    fs.writeFileSync(sourcePath, 'media');
+    await createStableSymlink(sourcePath, stagingPath);
+
+    const mode = fs.statSync(path.dirname(stagingPath)).mode & 0o777;
+    expect(mode).toBe(0o777);
+  });
+
   test('prefers the exact season-pack directory over a matching episode file', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'schrodrive-arr-pack-'));
     const mount = path.join(root, 'mount', 'alldebrid', '__all__');

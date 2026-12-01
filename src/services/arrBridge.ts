@@ -438,9 +438,20 @@ async function ensureDownloadsDir(): Promise<void> {
   const dir = getDownloadsPath();
   try {
     await fsp.mkdir(dir, { recursive: true });
+    // The staging tree is shared with the *arr containers.  SchroDrive may
+    // run as root while Sonarr/Radarr run as an unprivileged user; without a
+    // writable shared directory they cannot move the staging symlink into
+    // the final library.
+    await fsp.chmod(dir, 0o777);
   } catch {
     // Already exists
   }
+}
+
+/** Make one shared staging directory writable by the configured *arr user. */
+async function ensureArrStagingDir(dir: string): Promise<void> {
+  await fsp.mkdir(dir, { recursive: true });
+  await fsp.chmod(dir, 0o777);
 }
 
 /**
@@ -450,7 +461,7 @@ async function ensureDownloadsDir(): Promise<void> {
  * the same path inside their containers.
  */
 export async function createStableSymlink(sourcePath: string, symlinkPath: string): Promise<void> {
-  await fsp.mkdir(path.dirname(symlinkPath), { recursive: true });
+  await ensureArrStagingDir(path.dirname(symlinkPath));
   try { await fsp.unlink(symlinkPath); } catch { /* does not exist */ }
   await fsp.symlink(path.resolve(sourcePath), symlinkPath);
 }
@@ -664,8 +675,10 @@ export async function scanMountsForCompleted(): Promise<void> {
         }
 
         // Create symlinks in the downloads staging directory
-        const torrentDir = path.join(getDownloadsPath(), torrent.category || '', sanitiseName(torrent.name));
-        await fsp.mkdir(torrentDir, { recursive: true });
+        const categoryDir = path.join(getDownloadsPath(), torrent.category || '');
+        await ensureArrStagingDir(categoryDir);
+        const torrentDir = path.join(categoryDir, sanitiseName(torrent.name));
+        await ensureArrStagingDir(torrentDir);
 
         for (const file of foundFiles) {
             const symlinkPath = path.join(torrentDir, file.name);
