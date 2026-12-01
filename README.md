@@ -858,6 +858,7 @@ All configuration is done via environment variables. Below is the complete refer
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MOUNT_BASE` | `/mnt/schrodrive` (Linux) / `/Volumes/SchroDrive` (macOS) | Base mount directory |
+| `ARR_MOUNT_BASE` | `MOUNT_BASE` | Provider mount path visible inside Radarr/Sonarr; set when their bind mount uses a different container path |
 | `RCLONE_PATH` | `rclone` | Path to rclone binary |
 | `MOUNT_ALLOW_OTHER` | `true` | Allow other users to access mount |
 | `MOUNT_UID` / `PUID` | — | UID for mounted files |
