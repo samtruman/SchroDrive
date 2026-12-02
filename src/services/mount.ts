@@ -21,6 +21,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { randomBytes } from "crypto";
 import { spawnSync, spawn } from "child_process";
 import { config, providersSet } from "../core/config";
 import { WebDAVBridge } from "./webdavBridge";
@@ -35,6 +36,68 @@ import { sleep } from "../core/utils";
 
 /** Temporary directory for rclone config and logs. Initialised by mountVirtualDrive. */
 let tmpDir = path.join(os.tmpdir(), "schrodrive");
+
+interface RcloneRcCredentials {
+  username: string;
+  password: string;
+}
+
+/** Credentials are generated per provider and live only for this process. */
+const activeRcloneRcCredentials = new Map<string, RcloneRcCredentials>();
+
+/** Keep the RC port mapping identical for initial mounts, refreshes and remounts. */
+function providerRcloneRcPort(providerName: string): number {
+  if (config.mountRcloneRcPort <= 0) return 0;
+  const providerIndex = config.providers.indexOf(providerName);
+  return providerIndex >= 0 ? config.mountRcloneRcPort + providerIndex : 0;
+}
+
+function rcloneRcCredentials(providerName: string): RcloneRcCredentials {
+  const existing = activeRcloneRcCredentials.get(providerName);
+  if (existing) return existing;
+  const credentials = {
+    username: `schrodrive-${randomBytes(12).toString("hex")}`,
+    password: randomBytes(24).toString("base64url"),
+  };
+  activeRcloneRcCredentials.set(providerName, credentials);
+  return credentials;
+}
+
+function rcloneRcArgs(providerName: string): string[] {
+  const port = providerRcloneRcPort(providerName);
+  if (port <= 0) return [];
+  const credentials = rcloneRcCredentials(providerName);
+  return [
+    "--rc",
+    `--rc-addr=127.0.0.1:${port}`,
+    `--rc-user=${credentials.username}`,
+    `--rc-pass=${credentials.password}`,
+  ];
+}
+
+/** Returns the authenticated local RC endpoint for provider-scoped refreshes. */
+export function getProviderRcloneRcRequest(providerName: string): {
+  url: string;
+  headers: Record<string, string>;
+} | null {
+  const port = providerRcloneRcPort(providerName);
+  if (port <= 0) return null;
+  const credentials = rcloneRcCredentials(providerName);
+  const token = Buffer.from(`${credentials.username}:${credentials.password}`).toString("base64");
+  return {
+    url: `http://127.0.0.1:${port}/vfs/refresh`,
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Basic ${token}`,
+    },
+  };
+}
+
+function displayRcloneArgs(args: string[]): string {
+  return args
+    .map((arg) => arg.startsWith("--rc-user=") ? "--rc-user=<redacted>" : arg.startsWith("--rc-pass=") ? "--rc-pass=<redacted>" : arg)
+    .join(" ");
+}
 
 // ===========================================================================
 // External WebDAV Mount Config
@@ -456,15 +519,17 @@ export async function refreshProviderMountCache(
     ? [...new Set(directories.map((directory) => directory.startsWith('/') ? directory : `/${directory}`))]
     : ['/', '/__all__', '/movies', '/shows'];
 
-  for (const [providerIndex, providerName] of config.providers.entries()) {
+  for (const providerName of config.providers) {
     if (!providers.includes(providerName)) continue;
-    const rcUrl = `http://127.0.0.1:${config.mountRcloneRcPort + providerIndex}/vfs/refresh`;
+    const rc = getProviderRcloneRcRequest(providerName);
+    if (!rc) continue;
     for (const directory of refreshDirectories) {
       try {
-        const response = await fetch(rcUrl, {
+        const response = await fetch(rc.url, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: rc.headers,
           body: JSON.stringify({ fs: `${providerName}:`, dir: directory, recursive: options.recursive ? 'true' : 'false' }),
+          signal: AbortSignal.timeout(5000),
         });
         if (!response.ok) {
           console.warn(`[${new Date().toISOString()}][mount] provider mount refresh returned HTTP ${response.status} for ${providerName}${directory}`);
@@ -1021,16 +1086,16 @@ export async function mountVirtualDrive(): Promise<void> {
   const mounts: MountTarget[] = [];
   // Mount if we have direct WebDAV OR a running bridge
   if (ps.has("realdebrid") && (hasDirectWebDAV("realdebrid") || bridgePorts.has("realdebrid"))) {
-    mounts.push({ remote: "rd:", path: path.join(base, "realdebrid") });
+    mounts.push({ remote: "rd:", path: path.join(base, "realdebrid"), provider: "realdebrid" });
   }
   if (ps.has("torbox") && (hasDirectWebDAV("torbox") || bridgePorts.has("torbox"))) {
-    mounts.push({ remote: "torbox:", path: path.join(base, "torbox") });
+    mounts.push({ remote: "torbox:", path: path.join(base, "torbox"), provider: "torbox" });
   }
   if (ps.has("alldebrid") && (hasDirectWebDAV("alldebrid") || bridgePorts.has("alldebrid"))) {
-    mounts.push({ remote: "alldebrid:", path: path.join(base, "alldebrid") });
+    mounts.push({ remote: "alldebrid:", path: path.join(base, "alldebrid"), provider: "alldebrid" });
   }
   if (ps.has("premiumize") && (hasDirectWebDAV("premiumize") || bridgePorts.has("premiumize"))) {
-    mounts.push({ remote: "premiumize:", path: path.join(base, "premiumize") });
+    mounts.push({ remote: "premiumize:", path: path.join(base, "premiumize"), provider: "premiumize" });
   }
 
   if (!mounts.length) {
@@ -1038,7 +1103,7 @@ export async function mountVirtualDrive(): Promise<void> {
     return;
   }
 
-  for (const [mountIndex, m] of mounts.entries()) {
+  for (const m of mounts) {
     // Safe to cleanup the leaf mount path only
     ensureDir(m.path, { cleanupOnStale: true });
     if (!(await testRemote(m.remote, cfg))) {
@@ -1059,10 +1124,12 @@ export async function mountVirtualDrive(): Promise<void> {
     }
     args.push("--allow-non-empty");
 
-    if (config.mountRcloneRcPort > 0) {
-      const rcPort = config.mountRcloneRcPort + mountIndex;
-      args.push("--rc", `--rc-addr=127.0.0.1:${rcPort}`, "--rc-no-auth");
-      console.log(`[${new Date().toISOString()}][mount] rclone RC enabled on 127.0.0.1:${rcPort} for ${m.remote}`);
+    if (m.provider) {
+      const rcArgs = rcloneRcArgs(m.provider);
+      if (rcArgs.length) {
+        args.push(...rcArgs);
+        console.log(`[${new Date().toISOString()}][mount] rclone RC enabled for ${m.provider} on ${rcArgs[1].replace("--rc-addr=", "")}`);
+      }
     }
 
     // Apply user-provided mount options or fall back to configured defaults
@@ -1111,7 +1178,7 @@ export async function mountVirtualDrive(): Promise<void> {
     args.push(`--log-file=${logFile}`);
 
     if (config.mountRcloneRcPort <= 0) args.push("--daemon");
-    console.log(`[${new Date().toISOString()}][mount] rclone ${args.join(" ")}`);
+    console.log(`[${new Date().toISOString()}][mount] rclone ${displayRcloneArgs(args)}`);
     const p = spawn(config.rclonePath, args, { stdio: "inherit" });
     p.on("error", (e) => {
       console.error(`[${new Date().toISOString()}][mount] failed`, { remote: m.remote, err: (e as any)?.message });
@@ -1503,6 +1570,8 @@ const MOUNT_ERROR_PATTERNS = [
 interface MountTarget {
   remote: string;
   path: string;
+  /** Provider name for targeted rclone RC invalidation. */
+  provider?: string;
   /** Optional rclone config file path (e.g. cloud-links uses a dedicated config). */
   configPath?: string;
   /** Optional custom mount args — used instead of debrid config-driven args on remount. */
@@ -1687,9 +1756,11 @@ async function attemptRemount(mount: MountTarget, rcloneConfigPath: string): Pro
     args.push(`--log-file=${logFile}`);
   }
 
+  if (mount.provider) args.push(...rcloneRcArgs(mount.provider));
+
   if (config.mountRcloneRcPort <= 0) args.push("--daemon");
 
-  console.log(`[${ts()}][mount-health] re-mounting: rclone ${args.join(" ")}`);
+  console.log(`[${ts()}][mount-health] re-mounting: rclone ${displayRcloneArgs(args)}`);
 
   const p = spawn(config.rclonePath, args, { stdio: "inherit" });
   p.on("error", (e) => {
