@@ -18,6 +18,7 @@ import { parseMediaFilename } from './mediaParser';
 import { searchTmdb } from './tmdbService';
 import { arrTitleAliases, normalizeArrTitle } from './arrTitleIdentity';
 import { getManualIdentityOverrideForProviderSource } from './manualIdentity';
+import { getProviderRcloneRcRequest } from './mount';
 
 export type DirectFileAction = 'added' | 'changed' | 'deleted';
 export type SourceCategory = 'Movies' | 'Shows';
@@ -474,8 +475,8 @@ async function exposeAsArrStaging(route: ArrRoute, event: DirectFileEvent): Prom
 async function refreshProviderMount(route: ArrRoute, event?: DirectFileEvent): Promise<void> {
   if (!event || config.mountRcloneRcPort <= 0 || !route.sourcePathPrefix) return;
   const providerName = path.basename(route.sourcePathPrefix);
-  const providerIndex = Math.max(0, config.providers.indexOf(providerName));
-  const rcUrl = `http://127.0.0.1:${config.mountRcloneRcPort + providerIndex}/vfs/refresh`;
+  const rc = getProviderRcloneRcRequest(providerName);
+  if (!rc) return;
   const normalizedEventPath = event.path.replace(/^\/+|\/+$/g, "");
   const refreshPath = existsSync(path.join(route.sourcePathPrefix, "__all__"))
     ? normalizedEventPath.replace(/^(movies|shows)\//i, "")
@@ -485,13 +486,14 @@ async function refreshProviderMount(route: ArrRoute, event?: DirectFileEvent): P
   // file. Refreshing only `shows/Pack` leaves rclone's nested VFS entry stale.
   const directory = `/${path.posix.dirname(refreshPath).replace(/^\/+/, "")}`;
   try {
-    const response = await fetch(rcUrl, {
+    const response = await fetch(rc.url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: rc.headers,
       // rclone RC decodes JSON option values as strings. A boolean makes
       // vfs/refresh reject the request with HTTP 500 and leaves the mount
       // cache stale, so the completed item never reaches ARR.
       body: JSON.stringify({ fs: `${providerName}:`, dir: directory, recursive: "false" }),
+      signal: AbortSignal.timeout(5000),
     });
     if (!response.ok) console.warn("[provider-reconciliation] rclone VFS refresh returned HTTP " + response.status);
   } catch (error) {
