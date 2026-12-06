@@ -18,10 +18,13 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.mountRefreshDirectories = mountRefreshDirectories;
+exports.enqueueDirectArrTorrent = enqueueDirectArrTorrent;
 exports.getDownloadsPath = getDownloadsPath;
 exports.createStableSymlink = createStableSymlink;
 exports.pollDebridStatus = pollDebridStatus;
 exports.scanMountsForCompleted = scanMountsForCompleted;
+exports.getProviderSourceSearchDirs = getProviderSourceSearchDirs;
 exports.findBestMountMatch = findBestMountMatch;
 exports.scanDirRecursive = scanDirRecursive;
 exports.clearTrackedForTests = clearTrackedForTests;
@@ -48,11 +51,8 @@ const FAKE_WEBAPI_VERSION = '2.9.3';
 const STATUS_POLL_INTERVAL_MS = 15000;
 /** How often to scan mount paths for completed files (ms). */
 const MOUNT_SCAN_INTERVAL_MS = 10000;
-/** Maximum time allowed for a provider-finished item to materialise locally. */
-const MOUNT_MATERIALIZATION_TIMEOUT_MS = 15 * 60000;
-/** Local VFS refresh backoff; it never re-adds or re-queries the provider item. */
-const MOUNT_REFRESH_BACKOFF_MS = [0, 10000, 20000, 30000, 60000, 120000, 300000];
-const MOUNT_REFRESH_PROVIDER_MIN_INTERVAL_MS = 60000;
+/** Version of the one-shot provider-to-mount refresh policy. */
+const MOUNT_REFRESH_POLICY_VERSION = 3;
 /** Maximum time allowed for a real read probe of a newly visible mount file. */
 const MOUNT_READ_PROBE_TIMEOUT_MS = 30000;
 // ===========================================================================
@@ -61,7 +61,6 @@ const MOUNT_READ_PROBE_TIMEOUT_MS = 30000;
 /** All tracked torrents, keyed by uppercase info hash. */
 const tracked = new Map();
 let trackedStateLoaded = false;
-const lastMountRefreshAt = new Map();
 const mountRefreshInFlight = new Set();
 function persistTrackedTorrent(torrent) {
     try {
@@ -90,8 +89,28 @@ function loadTrackedTorrents() {
         for (const row of rows) {
             try {
                 const torrent = JSON.parse(row.state_json);
-                if (torrent?.hash && torrent?.magnet && torrent?.name)
+                if (torrent?.hash && torrent?.magnet && torrent?.name) {
+                    // Persisted torrents from the previous retry policies may already
+                    // have refreshed against a stale bridge/rclone listing. Give every
+                    // unfinished item one clean one-shot refresh under the synchronized
+                    // bridge -> rclone policy, while leaving materialized torrents alone.
+                    if (torrent.progress >= 1 &&
+                        !torrent.mountScanned &&
+                        torrent.mountRefreshScheduleVersion !== MOUNT_REFRESH_POLICY_VERSION) {
+                        torrent.mountRefreshScheduleVersion = MOUNT_REFRESH_POLICY_VERSION;
+                        torrent.mountRefreshRequested = false;
+                        torrent.mountRefreshProvider = undefined;
+                        torrent.mountRefreshLastAttemptAt = undefined;
+                        torrent.mountRefreshAttempts = 0;
+                        torrent.mountRefreshNextAttemptAt = undefined;
+                        torrent.mountMaterializationStartedAt = undefined;
+                        torrent.mountMaterializationDeadlineAt = undefined;
+                        torrent.mountMaterializationTimedOut = false;
+                        persistTrackedTorrent(torrent);
+                        console.log(`${LOG_PREFIX} migrated unfinished torrent "${torrent.name}" to one-shot synchronized refresh`);
+                    }
                     tracked.set(torrent.hash.toUpperCase(), torrent);
+                }
             }
             catch { /* Ignore one malformed record and restore the rest. */ }
         }
@@ -103,50 +122,82 @@ function loadTrackedTorrents() {
     }
 }
 function stateFingerprint(torrent) {
-    return `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.completionOn}|${torrent.mountScanned}|${torrent.mountRefreshRequested}|${torrent.mountRefreshProvider}|${torrent.mountRefreshLastAttemptAt}|${torrent.mountRefreshAttempts}|${torrent.mountRefreshNextAttemptAt}|${torrent.mountMaterializationStartedAt}|${torrent.mountMaterializationDeadlineAt}|${torrent.mountMaterializationTimedOut}|${torrent.contentPath}|${torrent.name}|${torrent.pollAttempts}|${torrent.arrImportRequested}|${torrent.arrImportCommandId}|${torrent.arrImportCommandStatus}|${torrent.arrImportCommandResult}`;
+    return `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.completionOn}|${torrent.mountScanned}|${torrent.mountRefreshRequested}|${torrent.mountRefreshProvider}|${torrent.mountRefreshLastAttemptAt}|${torrent.mountRefreshAttempts}|${torrent.mountRefreshScheduleVersion}|${torrent.mountRefreshNextAttemptAt}|${torrent.mountMaterializationStartedAt}|${torrent.mountMaterializationDeadlineAt}|${torrent.mountMaterializationTimedOut}|${torrent.contentPath}|${torrent.name}|${torrent.pollAttempts}|${torrent.arrImportRequested}|${torrent.arrImportCommandId}|${torrent.arrImportCommandStatus}|${torrent.arrImportCommandResult}`;
 }
 function mountRefreshDirectories(torrentName) {
-    // Refresh the release directory as well as its possible provider views.
+    // Refresh the parent listings first. New provider files are usually exposed
+    // directly below __all__, movies, or shows; refreshing only the not-yet-
+    // existing release path leaves rclone's cached parent directory untouched.
+    // Keep the release paths too for providers that expose nested release dirs.
     // The release name is a path segment, never an arbitrary path.
     const segment = torrentName.replace(/[\\/]/g, '_');
-    return [`/__all__/${segment}`, `/shows/${segment}`, `/movies/${segment}`, `/${segment}`];
+    return [
+        '/',
+        '/__all__',
+        '/shows',
+        '/movies',
+        `/__all__/${segment}`,
+        `/shows/${segment}`,
+        `/movies/${segment}`,
+        `/${segment}`,
+    ];
 }
-function mountRefreshProviderFor(torrent) {
-    return torrent.mountRefreshProvider || torrent.providerResults.find((result) => result.success && result.provider)?.provider;
-}
-function mountRefreshDue(torrent) {
-    const attempts = torrent.mountRefreshAttempts || 0;
-    const now = Date.now();
-    if (attempts >= MOUNT_REFRESH_BACKOFF_MS.length)
-        return false;
-    if (torrent.mountMaterializationDeadlineAt !== undefined && now > torrent.mountMaterializationDeadlineAt)
-        return false;
-    return !torrent.mountRefreshNextAttemptAt || now >= torrent.mountRefreshNextAttemptAt;
-}
-async function refreshTorrentMount(torrent, provider) {
-    if (!mountRefreshDue(torrent) || mountRefreshInFlight.has(provider))
-        return false;
-    const now = Date.now();
-    const providerNextAllowedAt = (lastMountRefreshAt.get(provider) || 0) + MOUNT_REFRESH_PROVIDER_MIN_INTERVAL_MS;
-    if (now < providerNextAllowedAt) {
-        torrent.mountRefreshNextAttemptAt = providerNextAllowedAt;
-        persistTrackedTorrent(torrent);
-        return false;
+/**
+ * Provider terminal status is not the same thing as provider file visibility.
+ * AllDebrid can report a completed magnet before its file tree is published
+ * to WebDAV.  Do not invalidate the bridge/rclone caches until the provider
+ * exposes at least one usable media file for the submitted torrent.
+ */
+async function providerFilesReadyForMount(torrent, provider, providerTorrentId) {
+    const providerImpl = providers_1.registry.get(provider);
+    if (!providerImpl?.isConfigured() || !providerImpl.getTorrentFileTree)
+        return undefined;
+    const torrentId = providerTorrentId || torrent.providerResults.find((result) => result.success && result.provider === provider)?.id;
+    if (!torrentId)
+        return null;
+    try {
+        const files = await providerImpl.getTorrentFileTree(torrentId);
+        const ready = files.some((file) => file.size > 0 && isMediaFile(file.path || file.name));
+        if (!ready) {
+            console.log(`${LOG_PREFIX} provider file tree not ready for "${torrent.name}"; deferring mount refresh`);
+            return null;
+        }
+        return files;
     }
+    catch (error) {
+        console.warn(`${LOG_PREFIX} provider file tree check deferred for "${torrent.name}": ${error?.message || String(error)}`);
+        return null;
+    }
+}
+async function refreshTorrentMount(torrent, provider, providerTorrentId) {
+    if (torrent.mountRefreshRequested || mountRefreshInFlight.has(provider))
+        return false;
+    const providerFiles = await providerFilesReadyForMount(torrent, provider, providerTorrentId);
+    if (providerFiles === null)
+        return false;
+    const targetId = providerTorrentId || torrent.providerResults.find((result) => result.success && result.provider === provider)?.id;
+    if (!targetId)
+        return false;
     mountRefreshInFlight.add(provider);
     try {
-        const attempt = torrent.mountRefreshAttempts || 0;
-        const refreshed = await (0, mount_1.refreshProviderMountCache)([provider], mountRefreshDirectories(torrent.name));
+        const refreshed = await (0, mount_1.refreshProviderMountCache)([provider], mountRefreshDirectories(torrent.name), {
+            refreshBridge: true,
+            // The provider bridge is rebuilt once, then invalidate each exposed
+            // view explicitly. A recursive refresh of `/` does not reliably
+            // invalidate rclone's cached `__all__`/`shows`/`movies` children.
+            recursive: false,
+            torrent: { id: targetId, name: torrent.name, filename: torrent.name },
+            torrentFiles: providerFiles,
+        });
         const refreshedAt = Date.now();
-        lastMountRefreshAt.set(provider, refreshedAt);
         torrent.mountRefreshRequested = true;
         torrent.mountRefreshProvider = provider;
         torrent.mountRefreshLastAttemptAt = refreshedAt;
-        torrent.mountRefreshAttempts = attempt + 1;
-        const nextDelay = MOUNT_REFRESH_BACKOFF_MS[attempt + 1];
-        torrent.mountRefreshNextAttemptAt = nextDelay === undefined ? undefined : refreshedAt + nextDelay;
+        torrent.mountRefreshAttempts = 1;
+        torrent.mountRefreshScheduleVersion = MOUNT_REFRESH_POLICY_VERSION;
+        torrent.mountRefreshNextAttemptAt = undefined;
         persistTrackedTorrent(torrent);
-        console.log(`${LOG_PREFIX} mount materialisation refresh ${attempt + 1}/${MOUNT_REFRESH_BACKOFF_MS.length} for "${torrent.name}"${refreshed ? '' : ' (VFS unavailable)'}`);
+        console.log(`${LOG_PREFIX} mount materialisation refresh completed for "${torrent.name}"${refreshed ? '' : ' (VFS unavailable)'}`);
         return refreshed;
     }
     finally {
@@ -257,16 +308,23 @@ const arrImportInFlight = new Set();
 // ===========================================================================
 /** Extracts the info hash from a magnet URI. */
 function extractInfoHash(magnet) {
-    const match = magnet.match(/urn:btih:([a-fA-F0-9]{40}|[a-zA-Z2-7]{32})/i);
-    if (!match)
-        return null;
-    const raw = match[1];
-    // Convert base32 to hex if needed — magnet spec allows 32-char base32
-    if (raw.length === 32) {
-        const hex = (0, utils_1.base32ToHex)(raw);
-        return hex ?? raw.toUpperCase();
+    try {
+        const values = new URL(magnet).searchParams.getAll('xt');
+        const btih = values.find((value) => /^urn:btih:/i.test(value))?.match(/^urn:btih:(.+)$/i)?.[1];
+        if (btih) {
+            if (/^[a-zA-Z2-7]{32}$/.test(btih))
+                return ((0, utils_1.base32ToHex)(btih) || btih).toUpperCase();
+            if (/^[a-fA-F0-9]{40}$/.test(btih))
+                return btih.toUpperCase();
+        }
+        const btmh = values.find((value) => /^urn:btmh:/i.test(value))?.match(/^urn:btmh:(.+)$/i)?.[1] || '';
+        if (/^1220[a-fA-F0-9]{40}$/.test(btmh))
+            return btmh.slice(4).toUpperCase();
     }
-    return raw.toUpperCase();
+    catch {
+        return null;
+    }
+    return null;
 }
 /** Extracts the display name from a magnet URI. */
 function extractMagnetName(magnet) {
@@ -282,6 +340,70 @@ function extractMagnetName(magnet) {
     const hash = extractInfoHash(magnet);
     return hash ? `torrent-${hash.slice(0, 8)}` : 'unknown-torrent';
 }
+/**
+ * Queue a GUI-selected magnet through the same provider-backed qBittorrent
+ * lifecycle used by Radarr/Sonarr. ARR still owns the final import; the
+ * bridge only owns provider submission and staging.
+ */
+async function enqueueDirectArrTorrent(input) {
+    if (!config_1.config.arrBridgeEnabled) {
+        throw new Error('ARR direct intake requires ARR_BRIDGE_ENABLED=true');
+    }
+    loadTrackedTorrents();
+    const hash = extractInfoHash(input.magnet);
+    if (!hash)
+        throw new Error('ARR direct intake requires a magnet with a btih/btmh infohash');
+    const existing = tracked.get(hash);
+    if (existing) {
+        if (existing.category !== input.category || (existing.tmdbId && existing.tmdbId !== input.tmdbId)) {
+            throw new Error('magnet ' + hash + ' is already tracked for a different ARR target');
+        }
+        return { hash, name: existing.name, category: existing.category, status: 'already-tracked' };
+    }
+    await ensureDownloadsDir();
+    const magnetName = extractMagnetName(input.magnet);
+    const torrentName = magnetName.startsWith('torrent-') ? input.name : magnetName;
+    const torrent = {
+        hash,
+        name: torrentName,
+        magnet: input.magnet,
+        state: 'downloading',
+        progress: 0,
+        size: 0,
+        addedOn: Math.floor(Date.now() / 1000),
+        completionOn: -1,
+        category: input.category,
+        mediaType: input.mediaType,
+        tmdbId: input.tmdbId,
+        tags: 'schrodrive-manual-intake',
+        savePath: path_1.default.join(getDownloadsPath(), input.category),
+        contentPath: '',
+        providerResults: [],
+        files: [],
+        pollAttempts: 0,
+        mountScanned: false,
+    };
+    tracked.set(hash, torrent);
+    persistTrackedTorrent(torrent);
+    const addStrategy = config_1.config.addStrategy || 'all';
+    providers_1.registry.addMagnetWithStrategy(torrent.magnet, torrent.name, addStrategy)
+        .then(({ results }) => {
+        torrent.providerResults = results.map((result) => ({
+            provider: result.provider,
+            id: result.result?.id || '',
+            success: result.success,
+        }));
+        if (results.every((result) => !result.success))
+            torrent.state = 'error';
+        persistTrackedTorrent(torrent);
+    })
+        .catch((error) => {
+        torrent.state = 'error';
+        persistTrackedTorrent(torrent);
+        console.error(LOG_PREFIX + ' Failed direct ARR intake for "' + torrent.name + '": ' + (error?.message || String(error)));
+    });
+    return { hash, name: torrent.name, category: torrent.category, status: 'queued' };
+}
 /** Returns the base download path for symlinks. */
 function getDownloadsPath() {
     return config_1.config.arrDownloadsPath || path_1.default.join(config_1.config.mountBase, 'downloads');
@@ -291,10 +413,20 @@ async function ensureDownloadsDir() {
     const dir = getDownloadsPath();
     try {
         await promises_1.default.mkdir(dir, { recursive: true });
+        // The staging tree is shared with the *arr containers.  SchroDrive may
+        // run as root while Sonarr/Radarr run as an unprivileged user; without a
+        // writable shared directory they cannot move the staging symlink into
+        // the final library.
+        await promises_1.default.chmod(dir, 0o777);
     }
     catch {
         // Already exists
     }
+}
+/** Make one shared staging directory writable by the configured *arr user. */
+async function ensureArrStagingDir(dir) {
+    await promises_1.default.mkdir(dir, { recursive: true });
+    await promises_1.default.chmod(dir, 0o777);
 }
 /**
  * Create a symlink whose target remains valid if *arr moves the link out of
@@ -303,7 +435,7 @@ async function ensureDownloadsDir() {
  * the same path inside their containers.
  */
 async function createStableSymlink(sourcePath, symlinkPath) {
-    await promises_1.default.mkdir(path_1.default.dirname(symlinkPath), { recursive: true });
+    await ensureArrStagingDir(path_1.default.dirname(symlinkPath));
     try {
         await promises_1.default.unlink(symlinkPath);
     }
@@ -444,19 +576,8 @@ async function pollDebridStatus() {
                 // Don't set to uploading yet — wait for mount scan to find files
                 if (!torrent.mountScanned) {
                     torrent.state = 'stalledDL'; // Signal: ready but waiting for mount
-                    const now = Date.now();
-                    if (!torrent.mountMaterializationStartedAt) {
-                        torrent.mountMaterializationStartedAt = now;
-                        torrent.mountMaterializationDeadlineAt = now + MOUNT_MATERIALIZATION_TIMEOUT_MS;
-                        torrent.mountMaterializationTimedOut = false;
-                    }
-                    const deadline = torrent.mountMaterializationDeadlineAt || now;
-                    if (now > deadline && !torrent.mountMaterializationTimedOut) {
-                        torrent.mountMaterializationTimedOut = true;
-                        console.error(`${LOG_PREFIX} provider reported "${torrent.name}" complete, but the file was not visible in the mount within ${MOUNT_MATERIALIZATION_TIMEOUT_MS / 60000} minutes`);
-                    }
-                    else {
-                        await refreshTorrentMount(torrent, info.provider);
+                    if (!torrent.mountRefreshRequested) {
+                        await refreshTorrentMount(torrent, info.provider, info.id);
                     }
                 }
             }
@@ -491,18 +612,18 @@ async function scanMountsForCompleted() {
     await ensureDownloadsDir();
     for (const torrent of ready) {
         try {
-            const refreshProvider = mountRefreshProviderFor(torrent);
-            if (refreshProvider)
-                await refreshTorrentMount(torrent, refreshProvider);
             // Search across all provider mount dirs for matching torrent folder
             const providers = config_1.config.providers;
             let foundPath = null;
             let foundFiles = [];
             for (const providerId of providers) {
                 const providerRoot = path_1.default.join(config_1.config.mountBase, providerId);
-                const allDir = path_1.default.join(providerRoot, '__all__');
-                // Check __all__ directory first (Zurg-style layout)
-                const searchDirs = [allDir, providerRoot];
+                // __all__ is the only provider source for ARR imports.  The /shows
+                // and /movies trees are organized views for media servers, not
+                // authoritative provider storage; falling back to providerRoot can
+                // therefore create a final link to an organizer view and bypass the
+                // canonical source contract.
+                const searchDirs = getProviderSourceSearchDirs(providerRoot);
                 for (const searchDir of searchDirs) {
                     try {
                         const match = await findBestMountMatch(searchDir, torrent.name);
@@ -522,16 +643,17 @@ async function scanMountsForCompleted() {
             }
             if (foundPath && foundFiles.length > 0) {
                 // Directory visibility is not sufficient: the provider/WebDAV layer
-                // may still return no usable download URL. Keep the item in the
-                // bounded materialization loop until at least one real media read
-                // succeeds, and only then notify Sonarr/Radarr.
+                // may still return no usable download URL. Require one real media
+                // read before notifying Sonarr/Radarr.
                 const probeFile = foundFiles.find((file) => file.size > 0) || foundFiles[0];
                 if (!probeFile || !(await probeMountFileReadable(probeFile.path))) {
                     continue;
                 }
                 // Create symlinks in the downloads staging directory
-                const torrentDir = path_1.default.join(getDownloadsPath(), torrent.category || '', (0, utils_1.sanitiseName)(torrent.name));
-                await promises_1.default.mkdir(torrentDir, { recursive: true });
+                const categoryDir = path_1.default.join(getDownloadsPath(), torrent.category || '');
+                await ensureArrStagingDir(categoryDir);
+                const torrentDir = path_1.default.join(categoryDir, (0, utils_1.sanitiseName)(torrent.name));
+                await ensureArrStagingDir(torrentDir);
                 for (const file of foundFiles) {
                     const symlinkPath = path_1.default.join(torrentDir, file.name);
                     try {
@@ -564,6 +686,10 @@ async function scanMountsForCompleted() {
     // not invoke SchroDrive's standalone organizer here: Radarr/Sonarr own the
     // final library folder and must decide its canonical path first.
 }
+/** Return only the authoritative provider source tree for ARR discovery. */
+function getProviderSourceSearchDirs(providerRoot) {
+    return [path_1.default.join(providerRoot, '__all__')];
+}
 function normaliseMountName(value) {
     return value
         .replace(/[.](mkv|mp4|avi|mov|wmv|m4v|ts|m2ts|webm)$/i, '')
@@ -581,35 +707,67 @@ function mountNameScore(target, candidate) {
     // merely because it shares a year, codec, language, or release-group token.
     return target === candidate ? 100000 : -1;
 }
-/** Resolve a completed torrent to its best mount entry. */
-async function findBestMountMatch(searchDir, torrentName) {
-    const entries = await promises_1.default.readdir(searchDir, { withFileTypes: true });
-    const target = normaliseMountName(torrentName);
-    if (!target)
+function mountFileScore(target, filename) {
+    // A category root such as /shows contains release directories, so the
+    // recursive scanner returns paths like release/file.mkv. The provider item
+    // identity is the release filename itself; compare the basename as well as
+    // the relative path without weakening the exact-match requirement.
+    return Math.max(mountNameScore(target, normaliseMountName(filename)), mountNameScore(target, normaliseMountName(path_1.default.basename(filename))));
+}
+/** Resolve a completed torrent to the exact release entry in a mount tree. */
+async function findExactMountMatch(searchDir, target) {
+    let entries;
+    try {
+        entries = await promises_1.default.readdir(searchDir, { withFileTypes: true });
+    }
+    catch {
         return null;
-    const directories = [];
-    const files = [];
+    }
+    // Prefer an exact directory/file at the current level. A category root such
+    // as /shows must never win merely because it contains the requested release
+    // somewhere below it; the returned path is the staging boundary and must be
+    // the release itself.
     for (const entry of entries) {
         const fullPath = path_1.default.join(searchDir, entry.name);
         const candidate = normaliseMountName(entry.name);
-        if (entry.isDirectory()) {
+        if (entry.isDirectory() && mountNameScore(target, candidate) >= 0) {
             const discovered = await scanDirRecursive(fullPath);
-            if (!discovered.length)
-                continue;
-            const directoryScore = mountNameScore(target, candidate);
-            const fileScore = Math.max(...discovered.map(file => mountNameScore(target, normaliseMountName(file.name))));
-            const score = Math.max(directoryScore, fileScore);
-            if (score >= 0)
-                directories.push({ path: fullPath, files: discovered, score });
-        }
-        else if (entry.isFile() && isVideoFile(entry.name)) {
-            const stat = await promises_1.default.stat(fullPath);
-            const score = mountNameScore(target, candidate);
-            if (score >= 0)
-                files.push({ path: searchDir, files: [{ name: entry.name, size: stat.size, path: fullPath }], score });
+            if (discovered.length > 0) {
+                return { path: fullPath, files: discovered, score: 200000 };
+            }
         }
     }
-    return [...directories, ...files].sort((a, b) => b.score - a.score)[0] || null;
+    for (const entry of entries) {
+        if (!entry.isFile() || !isVideoFile(entry.name))
+            continue;
+        const candidate = normaliseMountName(entry.name);
+        if (mountNameScore(target, candidate) < 0)
+            continue;
+        const fullPath = path_1.default.join(searchDir, entry.name);
+        const stat = await promises_1.default.stat(fullPath);
+        return { path: searchDir, files: [{ name: entry.name, size: stat.size, path: fullPath }], score: 150000 };
+    }
+    // Only recurse into directories that are not already an exact release. If
+    // an exact release is nested below /shows, return that directory directly
+    // instead of returning /shows with every release under it.
+    for (const entry of entries) {
+        if (!entry.isDirectory())
+            continue;
+        const candidate = normaliseMountName(entry.name);
+        if (mountNameScore(target, candidate) >= 0)
+            continue;
+        const nested = await findExactMountMatch(path_1.default.join(searchDir, entry.name), target);
+        if (nested)
+            return nested;
+    }
+    return null;
+}
+/** Resolve a completed torrent to its exact release entry in a mount tree. */
+async function findBestMountMatch(searchDir, torrentName) {
+    const target = normaliseMountName(torrentName);
+    if (!target)
+        return null;
+    return findExactMountMatch(searchDir, target);
 }
 /** Recursively scans a directory for video files. */
 async function scanDirRecursive(dir, rootDir = dir) {

@@ -384,16 +384,35 @@ async function refreshBridges() {
  * direct .torrent upload. Keeping this operation in the mount service lets
  * every caller use the same post-addition refresh contract.
  */
-async function refreshProviderMountCache(providerIds, directories) {
+async function refreshProviderMountCache(providerIds, directories, options = {}) {
     if (config_1.config.mountRcloneRcPort <= 0)
         return false;
     const providers = providerIds?.length
         ? config_1.config.providers.filter((provider) => providerIds.includes(provider))
         : config_1.config.providers;
     let refreshed = false;
-    const refreshDirectories = directories?.length
-        ? [...new Set(directories.map((directory) => directory.startsWith('/') ? directory : `/${directory}`))]
-        : ['/', '/__all__', '/movies', '/shows'];
+    if (options.refreshBridge) {
+        for (const providerName of providers) {
+            const bridge = activeBridges.get(providerName);
+            if (!bridge)
+                continue;
+            try {
+                await bridge.refresh();
+                if (options.torrent) {
+                    await bridge.refreshTorrent(options.torrent, options.torrentFiles);
+                }
+                refreshed = true;
+            }
+            catch (error) {
+                console.warn(`[${new Date().toISOString()}][mount] provider bridge refresh failed for ${providerName}: ${error?.message || String(error)}`);
+            }
+        }
+    }
+    const refreshDirectories = options.recursive
+        ? ['/']
+        : directories?.length
+            ? [...new Set(directories.map((directory) => directory.startsWith('/') ? directory : `/${directory}`))]
+            : ['/', '/__all__', '/movies', '/shows'];
     for (const [providerIndex, providerName] of config_1.config.providers.entries()) {
         if (!providers.includes(providerName))
             continue;
@@ -403,7 +422,7 @@ async function refreshProviderMountCache(providerIds, directories) {
                 const response = await fetch(rcUrl, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ fs: `${providerName}:`, dir: directory, recursive: 'false' }),
+                    body: JSON.stringify({ fs: `${providerName}:`, dir: directory, recursive: options.recursive ? 'true' : 'false' }),
                 });
                 if (!response.ok) {
                     console.warn(`[${new Date().toISOString()}][mount] provider mount refresh returned HTTP ${response.status} for ${providerName}${directory}`);

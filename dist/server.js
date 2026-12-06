@@ -2026,6 +2026,7 @@ function startServer() {
                     identity,
                     delegatedTo: mediaType === "tv" ? "sonarr" : "radarr",
                     status: "grabbed",
+                    handoff: pushed.handoff,
                     arrEntityCreated: pushed.arrEntityCreated,
                     result: pushed.response,
                 });
@@ -2044,15 +2045,10 @@ function startServer() {
                 (0, manualIdentity_1.saveManualIdentityOverride)({ kind, title, year: Number(identity.year) || undefined, tmdbId }, { tmdbId, title, year: Number(identity.year) || undefined, kind, imdbId: identity.imdbId, tvdbId: identity.tvdbId, season: Number(identity.season) || undefined, episode: Number(identity.episode) || undefined });
             }
             const result = await provider.addMagnet(magnet, name);
-            // Direct standalone additions bypass the provider registry, which is
-            // where the regular post-add mount invalidation normally happens.
-            // Invalidate the provider VFS before asking the reconciliation worker
-            // to materialize the identity, otherwise the organizer can only see
-            // the stale directory listing and no symlink is created.
-            await (0, mount_1.refreshProviderMountCache)();
             // Reuse the configured lightweight reconciliation path when available.
             // It is intentionally fire-and-forget: adding the provider item must
-            // not block on mount readiness or turn this endpoint into a poll loop.
+            // not block on provider/WebDAV publication or turn this endpoint into a
+            // provider refresh loop.
             void (0, providerReconciliationRuntime_1.refreshProviderActivity)().catch((error) => {
                 console.warn(`[${new Date().toISOString()}][api/add/intake] organizer refresh deferred`, error?.message || String(error));
             });

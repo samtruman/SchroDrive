@@ -346,6 +346,14 @@ class BridgeCache {
             expiresAt: Date.now() + this.listTtlMs,
         };
     }
+    /** Merges targeted directories into the current listing without dropping other torrents. */
+    mergeTorrentList(dirs) {
+        const current = this.getTorrentList() || this.staleTorrentList || [];
+        const merged = new Map(current.map((directory) => [String(directory.id), directory]));
+        for (const directory of dirs)
+            merged.set(String(directory.id), directory);
+        this.setTorrentList([...merged.values()]);
+    }
     // -------------------------------------------------------------------------
     // Torrent File Info
     // -------------------------------------------------------------------------
@@ -919,7 +927,59 @@ class WebDAVBridge {
     async refresh() {
         log(this.provider, "Forcing cache refresh");
         this.cache.clear();
-        await this.getDirectories();
+        // A forced refresh is a synchronization barrier for the mount layer.
+        // Do not go through getDirectories(): when a stale persistent inventory
+        // exists it deliberately returns that inventory immediately and refreshes
+        // in the background. That is correct for normal WebDAV reads, but it
+        // would let rclone cache the old directory listing again before the fresh
+        // provider response arrives.
+        if (this.directoriesInFlight) {
+            await this.directoriesInFlight;
+            return;
+        }
+        const refresh = this.refreshDirectories();
+        this.directoriesInFlight = refresh;
+        try {
+            await refresh;
+        }
+        finally {
+            if (this.directoriesInFlight === refresh)
+                this.directoriesInFlight = null;
+        }
+    }
+    /**
+     * Adds one provider item to the bridge inventory when the provider's full
+     * status listing has not exposed it yet but its file tree is already ready.
+     */
+    async refreshTorrent(torrent, files) {
+        if (this.directoriesInFlight)
+            await this.directoriesInFlight;
+        let directories = [];
+        if (files?.length) {
+            const originalName = torrent.filename || torrent.name || String(torrent.id);
+            directories = [{
+                    id: String(torrent.id),
+                    name: (0, utils_1.sanitiseName)(originalName),
+                    originalName,
+                    files: files.map((file) => ({
+                        id: String(file.id || file.path || file.name),
+                        name: file.path || file.name,
+                        size: file.size,
+                    })),
+                }];
+        }
+        else {
+            const providerImpl = providers_1.registry.get(this.provider);
+            if (providerImpl?.fetchDirectoriesForIds) {
+                directories = await providerImpl.fetchDirectoriesForIds([torrent]);
+            }
+        }
+        if (directories.length === 0)
+            return false;
+        this.cache.mergeTorrentList(directories);
+        this.lastRefresh = new Date().toISOString();
+        log(this.provider, `Targeted torrent refresh completed for ${torrent.id}`);
+        return true;
     }
     /**
      * Returns a snapshot of the bridge's current runtime status.
