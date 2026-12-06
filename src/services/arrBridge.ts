@@ -84,6 +84,9 @@ interface TrackedTorrent {
   completionOn: number;
   /** Category assigned by *arr (e.g. "radarr", "sonarr"). */
   category: string;
+  /** Canonical media identity supplied by the manual GUI intake. */
+  mediaType?: 'movie' | 'tv';
+  tmdbId?: string;
   /** Tags assigned by *arr. */
   tags: string;
   /** Configured save path (where symlinks go). */
@@ -140,6 +143,21 @@ interface TrackedTorrent {
   arrImportNextAttemptAt?: number;
   arrImportError?: string;
 }
+
+export type DirectArrTorrentInput = {
+  magnet: string;
+  name: string;
+  category: 'radarr' | 'sonarr';
+  mediaType: 'movie' | 'tv';
+  tmdbId: string;
+};
+
+export type DirectArrTorrentResult = {
+  hash: string;
+  name: string;
+  category: string;
+  status: 'queued' | 'already-tracked';
+};
 
 // ===========================================================================
 // State
@@ -406,15 +424,19 @@ const arrImportInFlight = new Set<string>();
 
 /** Extracts the info hash from a magnet URI. */
 function extractInfoHash(magnet: string): string | null {
-  const match = magnet.match(/urn:btih:([a-fA-F0-9]{40}|[a-zA-Z2-7]{32})/i);
-  if (!match) return null;
-  const raw = match[1];
-  // Convert base32 to hex if needed — magnet spec allows 32-char base32
-  if (raw.length === 32) {
-    const hex = base32ToHex(raw);
-    return hex ?? raw.toUpperCase();
+  try {
+    const values = new URL(magnet).searchParams.getAll('xt');
+    const btih = values.find((value) => /^urn:btih:/i.test(value))?.match(/^urn:btih:(.+)$/i)?.[1];
+    if (btih) {
+      if (/^[a-zA-Z2-7]{32}$/.test(btih)) return (base32ToHex(btih) || btih).toUpperCase();
+      if (/^[a-fA-F0-9]{40}$/.test(btih)) return btih.toUpperCase();
+    }
+    const btmh = values.find((value) => /^urn:btmh:/i.test(value))?.match(/^urn:btmh:(.+)$/i)?.[1] || '';
+    if (/^1220[a-fA-F0-9]{40}$/.test(btmh)) return btmh.slice(4).toUpperCase();
+  } catch {
+    return null;
   }
-  return raw.toUpperCase();
+  return null;
 }
 
 /** Extracts the display name from a magnet URI. */
@@ -429,6 +451,74 @@ function extractMagnetName(magnet: string): string {
   }
   const hash = extractInfoHash(magnet);
   return hash ? `torrent-${hash.slice(0, 8)}` : 'unknown-torrent';
+}
+
+/**
+ * Queue a GUI-selected magnet through the same provider-backed qBittorrent
+ * lifecycle used by Radarr/Sonarr. ARR still owns the final import; the
+ * bridge only owns provider submission and staging.
+ */
+export async function enqueueDirectArrTorrent(input: DirectArrTorrentInput): Promise<DirectArrTorrentResult> {
+  if (!config.arrBridgeEnabled) {
+    throw new Error('ARR direct intake requires ARR_BRIDGE_ENABLED=true');
+  }
+  loadTrackedTorrents();
+  const hash = extractInfoHash(input.magnet);
+  if (!hash) throw new Error('ARR direct intake requires a magnet with a btih/btmh infohash');
+
+  const existing = tracked.get(hash);
+  if (existing) {
+    if (existing.category !== input.category || (existing.tmdbId && existing.tmdbId !== input.tmdbId)) {
+      throw new Error('magnet ' + hash + ' is already tracked for a different ARR target');
+    }
+    return { hash, name: existing.name, category: existing.category, status: 'already-tracked' };
+  }
+
+  await ensureDownloadsDir();
+  const magnetName = extractMagnetName(input.magnet);
+  const torrentName = magnetName.startsWith('torrent-') ? input.name : magnetName;
+  const torrent: TrackedTorrent = {
+    hash,
+    name: torrentName,
+    magnet: input.magnet,
+    state: 'downloading',
+    progress: 0,
+    size: 0,
+    addedOn: Math.floor(Date.now() / 1000),
+    completionOn: -1,
+    category: input.category,
+    mediaType: input.mediaType,
+    tmdbId: input.tmdbId,
+    tags: 'schrodrive-manual-intake',
+    savePath: path.join(getDownloadsPath(), input.category),
+    contentPath: '',
+    providerResults: [],
+    files: [],
+    pollAttempts: 0,
+    mountScanned: false,
+  };
+
+  tracked.set(hash, torrent);
+  persistTrackedTorrent(torrent);
+
+  const addStrategy = config.addStrategy || 'all';
+  registry.addMagnetWithStrategy(torrent.magnet, torrent.name, addStrategy)
+    .then(({ results }) => {
+      torrent.providerResults = results.map((result) => ({
+        provider: result.provider,
+        id: result.result?.id || '',
+        success: result.success,
+      }));
+      if (results.every((result) => !result.success)) torrent.state = 'error';
+      persistTrackedTorrent(torrent);
+    })
+    .catch((error: any) => {
+      torrent.state = 'error';
+      persistTrackedTorrent(torrent);
+      console.error(LOG_PREFIX + ' Failed direct ARR intake for "' + torrent.name + '": ' + (error?.message || String(error)));
+    });
+
+  return { hash, name: torrent.name, category: torrent.category, status: 'queued' };
 }
 
 /** Returns the base download path for symlinks. */
