@@ -8,6 +8,7 @@ describe("ARR manual release grab", () => {
     radarrKey: config.providerReconciliationRadarrApiKey,
     sonarrUrl: config.providerReconciliationSonarrUrl,
     sonarrKey: config.providerReconciliationSonarrApiKey,
+    arrBridgeEnabled: config.arrBridgeEnabled,
     fetch: globalThis.fetch,
   };
 
@@ -16,6 +17,7 @@ describe("ARR manual release grab", () => {
     config.providerReconciliationRadarrApiKey = original.radarrKey;
     config.providerReconciliationSonarrUrl = original.sonarrUrl;
     config.providerReconciliationSonarrApiKey = original.sonarrKey;
+    config.arrBridgeEnabled = original.arrBridgeEnabled;
     globalThis.fetch = original.fetch;
   });
 
@@ -242,6 +244,7 @@ describe("ARR manual release grab", () => {
   test("does not fall back to the RSS push path when the ARR release is not found", async () => {
     config.providerReconciliationRadarrUrl = "http://radarr.test";
     config.providerReconciliationRadarrApiKey = "fixture-key";
+    config.arrBridgeEnabled = false;
 
     globalThis.fetch = (async (input) => {
       const url = String(input);
@@ -255,7 +258,97 @@ describe("ARR manual release grab", () => {
       magnet: "magnet:?xt=urn:btih:ABCDEF1234567890ABCDEF1234567890ABCDEF12",
       identity: { tmdbId: 1368337, title: "The Odyssey" },
       release: { title: "Missing release", infoHash: "ABCDEF1234567890ABCDEF1234567890ABCDEF12" },
-    })).rejects.toThrow("Radarr non ha restituito la release selezionata");
+    })).rejects.toThrow("ARR direct intake requires ARR_BRIDGE_ENABLED=true");
+  });
+
+  test("rejects an ARR result without the exact magnet hash", async () => {
+    config.providerReconciliationRadarrUrl = "http://radarr.test";
+    config.providerReconciliationRadarrApiKey = "fixture-key";
+    config.arrBridgeEnabled = false;
+
+    globalThis.fetch = (async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v3/movie")) {
+        return new Response(JSON.stringify([{ id: 42, tmdbId: 1368337 }]), { status: 200 });
+      }
+      if (url.includes("/api/v3/release?movieId=42")) {
+        return new Response(JSON.stringify([{ title: "The Odyssey 2160p", movieId: 42 }]), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof fetch;
+
+    await expect(pushReleaseToArr("movie", {
+      magnet: "magnet:?xt=urn:btih:ABCDEF1234567890ABCDEF1234567890ABCDEF12",
+      identity: { tmdbId: 1368337, title: "The Odyssey" },
+      release: { title: "The Odyssey 2160p" },
+    })).rejects.toThrow("ARR direct intake requires ARR_BRIDGE_ENABLED=true");
+  });
+
+  test("hands the exact magnet to the bridge when ARR search is eventually consistent", async () => {
+    config.providerReconciliationRadarrUrl = "http://radarr.test";
+    config.providerReconciliationRadarrApiKey = "fixture-key";
+    config.arrBridgeEnabled = true;
+
+    const magnetHash = "0123456789ABCDEF0123456789ABCDEF01234567";
+    globalThis.fetch = (async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v3/movie")) {
+        return new Response(JSON.stringify([{ id: 42, tmdbId: 1368337 }]), { status: 200 });
+      }
+      if (url.includes("/api/v3/release?movieId=42")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      throw new Error("unexpected ARR request: " + url);
+    }) as typeof fetch;
+
+    const result = await pushReleaseToArr("movie", {
+      magnet: "magnet:?xt=urn:btih:" + magnetHash + "&dn=The%20Odyssey%202160p",
+      identity: { tmdbId: 1368337, title: "The Odyssey", year: 2026 },
+      release: { title: "The Odyssey 2160p", infoHash: magnetHash },
+    });
+
+    expect(result.handoff).toBe("direct-bridge");
+    expect(result.endpoint).toBe("arr-bridge:/api/v2/torrents/add");
+    expect(result.arrEntityCreated).toBe(false);
+  });
+
+  test("reuses the entity created by a concurrent ARR request after HTTP 409", async () => {
+    config.providerReconciliationRadarrUrl = "http://radarr.test";
+    config.providerReconciliationRadarrApiKey = "fixture-key";
+
+    const magnetHash = "9999999999999999999999999999999999999999";
+    const candidate = { title: "The Odyssey 2160p", infoHash: magnetHash, movieId: 77 };
+    let movieReads = 0;
+    let moviePosts = 0;
+    globalThis.fetch = (async (input, init) => {
+      const request = new Request(String(input), init);
+      if (request.url.endsWith("/api/v3/movie") && request.method === "GET") {
+        movieReads += 1;
+        return new Response(JSON.stringify(movieReads === 1 ? [] : [{ id: 77, tmdbId: 1368337, title: "The Odyssey" }]), { status: 200 });
+      }
+      if (request.url.includes("/api/v3/movie/lookup?term=tmdb%3A1368337")) {
+        return new Response(JSON.stringify([{ tmdbId: 1368337, title: "The Odyssey", year: 2026 }]), { status: 200 });
+      }
+      if (request.url.endsWith("/api/v3/qualityprofile")) return new Response(JSON.stringify([{ id: 6 }]), { status: 200 });
+      if (request.url.endsWith("/api/v3/rootfolder")) return new Response(JSON.stringify([{ path: "/movies", accessible: true }]), { status: 200 });
+      if (request.url.endsWith("/api/v3/movie") && request.method === "POST") {
+        moviePosts += 1;
+        return new Response(JSON.stringify({}), { status: 409 });
+      }
+      if (request.url.includes("/api/v3/release?movieId=77")) return new Response(JSON.stringify([candidate]), { status: 200 });
+      return new Response(JSON.stringify(candidate), { status: 200 });
+    }) as typeof fetch;
+
+    const result = await pushReleaseToArr("movie", {
+      magnet: "magnet:?xt=urn:btih:" + magnetHash,
+      identity: { tmdbId: 1368337, title: "The Odyssey", year: 2026 },
+      release: { title: candidate.title, infoHash: magnetHash },
+    });
+
+    expect(moviePosts).toBe(1);
+    expect(movieReads).toBe(2);
+    expect(result.arrEntityCreated).toBe(false);
+    expect(result.handoff).toBe("arr-release");
   });
 
   test("does not grab a matching release rejected by ARR policy", async () => {

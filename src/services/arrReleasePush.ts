@@ -1,4 +1,6 @@
 import { config } from "../core/config";
+import { base32ToHex } from "../core/utils";
+import { enqueueDirectArrTorrent } from "./arrBridge";
 
 export type ArrMediaType = "movie" | "tv";
 
@@ -28,6 +30,7 @@ export type ArrReleasePushResult = {
   endpoint: string;
   searchEndpoint: string;
   arrEntityCreated: boolean;
+  handoff: "arr-release" | "direct-bridge";
   response: unknown;
 };
 
@@ -101,34 +104,32 @@ function normaliseHash(value: unknown): string {
 
 function hashFromMagnet(magnet: string): string {
   try {
-    const xt = new URL(magnet).searchParams.get("xt") || "";
-    return normaliseHash(xt.replace(/^urn:btih:/i, ""));
+    const values = new URL(magnet).searchParams.getAll("xt");
+    const value = values.find((xt) => /^urn:btih:/i.test(xt) || /^urn:btmh:/i.test(xt)) || "";
+    const btih = value.match(/^urn:btih:(.+)$/i)?.[1];
+    if (btih) {
+      if (/^[a-f0-9]{40}$/i.test(btih)) return btih.toLowerCase();
+      if (/^[a-z2-7]{32}$/i.test(btih)) return (base32ToHex(btih) || "").toLowerCase();
+    }
+    const btmh = value.match(/^urn:btmh:(.+)$/i)?.[1] || "";
+    if (/^1220[a-f0-9]{40}$/i.test(btmh)) return btmh.slice(4).toLowerCase();
+    return "";
   } catch {
     return "";
   }
 }
 
-function normaliseTitle(value: unknown): string {
-  return String(value || "")
-    .toLowerCase()
-    .replace(/\.[a-z0-9]{2,4}$/i, "")
-    .replace(/[^a-z0-9]+/g, "")
-    .trim();
-}
-
 function releaseMatches(candidate: any, input: ArrReleaseInput | undefined, magnet: string): boolean {
-  const selectedHash = normaliseHash(input?.infoHash) || hashFromMagnet(magnet);
+  const magnetHash = hashFromMagnet(magnet);
+  const selectedHash = normaliseHash(input?.infoHash);
+  if (selectedHash && magnetHash && selectedHash !== magnetHash) {
+    throw new Error("release hash does not match magnet hash");
+  }
+  const expectedHash = magnetHash || selectedHash;
   const candidateHash = normaliseHash(candidate?.infoHash || candidate?.releaseHash);
-  if (selectedHash && candidateHash) return selectedHash === candidateHash;
-
-  const selectedTitle = normaliseTitle(input?.title);
-  const candidateTitle = normaliseTitle(candidate?.title);
-  if (!selectedTitle || !candidateTitle || selectedTitle !== candidateTitle) return false;
-
-  const selectedSize = Number(input?.size || 0);
-  const candidateSize = Number(candidate?.size || 0);
-  if (!selectedSize || !candidateSize) return true;
-  return Math.abs(selectedSize - candidateSize) / Math.max(selectedSize, candidateSize) < 0.03;
+  // Titles and sizes are metadata, not release identity. Never grab a
+  // different release when ARR has not returned the exact selected hash.
+  return Boolean(expectedHash && candidateHash) && expectedHash === candidateHash;
 }
 
 function releasePolicyRejection(candidate: any): string | undefined {
@@ -209,8 +210,18 @@ async function ensureArrEntity(route: ArrRoute, mediaType: ArrMediaType, identit
       ? { addOptions: { searchForMovie: false } }
       : { seasonFolder: true, addOptions: { searchForMissingEpisodes: false } }),
   };
-  const created = await arrPost(route, collectionEndpoint, payload);
-  return { entity: created, created: true };
+  try {
+    const created = await arrPost(route, collectionEndpoint, payload);
+    return { entity: created, created: true };
+  } catch (error: any) {
+    // Two manual requests can race between the collection GET and POST. A
+    // 409 is safe only when the entity that won the race has the same TMDB ID.
+    if (/HTTP 409\b/.test(error?.message || "")) {
+      const raced = findByTmdbId(await arrGet(route, collectionEndpoint), tmdbId);
+      if (raced) return { entity: raced, created: false };
+    }
+    throw error;
+  }
 }
 
 function seasonFromTitle(title: string): number | undefined {
@@ -311,7 +322,32 @@ export async function pushReleaseToArr(
     throw new Error(`${route.name} API is not configured for manual ARR grab`);
   }
 
-  const { candidate, searchEndpoint, created } = await findArrRelease(route, mediaType, input.identity, input.release, input.magnet);
+  let found: { candidate: any; searchEndpoint: string; created: boolean };
+  try {
+    found = await findArrRelease(route, mediaType, input.identity, input.release, input.magnet);
+  } catch (error: any) {
+    // ARR's release search is eventually consistent. If the GUI supplied a
+    // validated magnet, preserve that exact release instead of substituting
+    // another result with the same title or size.
+    if (!/non ha restituito la release selezionata/.test(error?.message || "")) throw error;
+    const ensured = await ensureArrEntity(route, mediaType, input.identity);
+    const direct = await enqueueDirectArrTorrent({
+      magnet: input.magnet,
+      name: input.release?.title || input.name || input.identity.title || "manual-arr-intake",
+      category: mediaType === "tv" ? "sonarr" : "radarr",
+      mediaType,
+      tmdbId: String(input.identity.tmdbId || ""),
+    });
+    return {
+      mediaType,
+      endpoint: "arr-bridge:/api/v2/torrents/add",
+      searchEndpoint: "",
+      arrEntityCreated: ensured.created,
+      handoff: "direct-bridge",
+      response: direct,
+    };
+  }
+  const { candidate, searchEndpoint, created } = found;
   const endpoint = `${normaliseBaseUrl(route.baseUrl)}/api/v3/release`;
   const response = await fetch(endpoint, {
     method: "POST",
@@ -319,5 +355,5 @@ export async function pushReleaseToArr(
     body: JSON.stringify(candidate),
   });
   const body = await readJson(response, `${route.name} manual grab`);
-  return { mediaType, endpoint, searchEndpoint, arrEntityCreated: created, response: body };
+  return { mediaType, endpoint, searchEndpoint, arrEntityCreated: created, handoff: "arr-release", response: body };
 }
