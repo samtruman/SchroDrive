@@ -28,7 +28,7 @@ import { startAutoUpdater } from "./services/autoUpdate";
 import { getConfigWithSources, saveConfigToFile, triggerRestart, isRunningInDocker, CONFIG_SCHEMA } from "./core/configApi";
 import { logBuffer } from "./core/logger";
 import { rateLimiter } from "./core/rateLimiter";
-import { getBridgeStatuses, refreshBridges, getExternalWebdavStatus } from "./services/mount";
+import { getBridgeStatuses, refreshAllRcloneMounts, refreshBridges, getExternalWebdavStatus } from "./services/mount";
 import { getPreWarmStatus } from "./services/cloudLinks/bridge";
 import { getBlacklistEntries, getBlacklistCount, addToBlacklist, removeFromBlacklist, isBlacklisted } from "./core/blacklist";
 import { tokenRotator } from "./core/tokenRotator";
@@ -331,11 +331,24 @@ export function startServer() {
     res.json({ ok: true, bridges: getBridgeStatuses() });
   });
 
-  /** POST /api/webdav/refresh — Forces a cache refresh on all active bridges. */
+  /**
+   * POST /api/webdav/refresh — Refreshes both cache layers for the mount.
+   *
+   * The bridge cache is refreshed first so rclone never observes the old
+   * provider directory listing. Once that completes, every active rclone VFS
+   * cache is invalidated recursively from its root.
+   */
   app.post("/api/webdav/refresh", async (_req, res) => {
     try {
       await refreshBridges();
-      res.json({ ok: true, message: "Cache refreshed", bridges: getBridgeStatuses() });
+      const mounts = await refreshAllRcloneMounts();
+      const failedMounts = mounts.filter((mount) => !mount.ok);
+      res.status(failedMounts.length ? 502 : 200).json({
+        ok: failedMounts.length === 0,
+        message: failedMounts.length ? "Bridge refreshed but one or more VFS mounts failed" : "Bridge and VFS caches refreshed",
+        bridges: getBridgeStatuses(),
+        mounts,
+      });
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err?.message || String(err) });
     }

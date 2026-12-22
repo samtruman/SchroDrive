@@ -71,6 +71,26 @@ export async function refreshRcloneMount(provider: string, relativePath: string)
   return refreshPath(parentPath);
 }
 
+/**
+ * Invalidates the complete VFS directory cache for every active rclone mount.
+ *
+ * Bridge refresh and rclone VFS refresh are separate cache layers. The public
+ * refresh endpoint must invalidate both, otherwise newly discovered provider
+ * directories can remain invisible through the FUSE mount until dir-cache-time
+ * expires. This intentionally refreshes only rclone's directory cache; it does
+ * not re-fetch provider items itself.
+ */
+export async function refreshAllRcloneMounts(): Promise<Array<{ provider: string; ok: boolean }>> {
+  const mounts = Array.from(activeRcloneRcPorts.keys());
+  const results = await Promise.all(
+    mounts.map(async (provider) => ({
+      provider,
+      ok: await refreshRcloneMount(provider, "/"),
+    })),
+  );
+  return results;
+}
+
 // ===========================================================================
 // External WebDAV Mount Config
 // ===========================================================================

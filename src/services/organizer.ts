@@ -27,6 +27,7 @@ import { getWebdavOrganiserRoots } from "./mount";
 import { parseMediaFilename, selectMediaCandidate } from "./mediaParser";
 import { parseDavDebridFilename } from "./davdebridParser";
 import { getOrganizerReview, recordOrganizerReview, type ReviewOverride } from "./organizerReview";
+import { refreshJellyfinLibrary } from "../integrations/jellyfin";
 
 // ===========================================================================
 // Types & Constants
@@ -183,6 +184,8 @@ export interface Parsed {
   season?: number;
   /** Episode number (only for type "tv" with standard numbering). */
   episode?: number;
+  /** Inclusive end episode for a multi-episode release. */
+  episodeEnd?: number;
   /** Absolute episode number for anime-style numbering. */
   absolute?: number;
   /** File extension including the dot (e.g. ".mkv"). */
@@ -1018,6 +1021,7 @@ export async function organizeOnce(opts?: { dryRun?: boolean; limit?: number }) 
   let movieCount = 0;
   let tvCount = 0;
   let unknownCount = 0;
+  let createdLinks = 0;
   const unknownSamples: string[] = [];
   for (const src of files) {
     const base = path.basename(src);
@@ -1104,13 +1108,29 @@ export async function organizeOnce(opts?: { dryRun?: boolean; limit?: number }) 
     // The suffix is only used on collision, so the existing canonical/original
     // naming remains unchanged for the common case.
     const safeDst = dryRun ? dst : await resolveCollisionTarget(src, dst);
+    const destinationExisted = !dryRun && await fsp.lstat(safeDst).then(() => true).catch(() => false);
     await makeSymlink(src, safeDst, dryRun, true);
+    if (!dryRun && !destinationExisted && await fsp.lstat(safeDst).then((st) => st.isSymbolicLink()).catch(() => false)) {
+      createdLinks++;
+    }
     processed++;
+  }
+
+  // Jellyfin does not reliably discover new symlinked media on its own.
+  // Trigger one library refresh only when this pass actually created new
+  // organised entries; unchanged periodic scans remain completely quiet.
+  if (!dryRun && createdLinks > 0 && config.refreshLibraryOnAdd) {
+    try {
+      await refreshJellyfinLibrary();
+      console.log(`[${new Date().toISOString()}][organize] Jellyfin refresh triggered`, { createdLinks });
+    } catch (err: any) {
+      console.error(`[${new Date().toISOString()}][organize] Jellyfin refresh failed`, { err: err?.message || String(err), createdLinks });
+    }
   }
 
   console.log(
     `[${new Date().toISOString()}][organize] complete`,
-    { count: processed, movies: movieCount, tv: tvCount, unknown: unknownCount, dryRun, organizedBase: config.organizedBase, unknownSamples }
+    { count: processed, createdLinks, movies: movieCount, tv: tvCount, unknown: unknownCount, dryRun, organizedBase: config.organizedBase, unknownSamples }
   );
 }
 

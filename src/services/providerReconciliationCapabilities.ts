@@ -14,7 +14,7 @@ export interface ReconciliationCapabilities {
   pushEvents: boolean;
 }
 
-export type ReconciliationMode = 'disabled' | 'polling-hybrid' | 'polling-full-only' | 'push-only';
+export type ReconciliationMode = 'disabled' | 'polling' | 'polling-hybrid' | 'polling-full-only' | 'push-only';
 
 export interface ReconciliationCapabilityAssessment {
   capabilities: ReconciliationCapabilities;
