@@ -19,6 +19,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.getDownloadsPath = getDownloadsPath;
+exports.getArrVisibleMountPath = getArrVisibleMountPath;
 exports.createStableSymlink = createStableSymlink;
 exports.pollDebridStatus = pollDebridStatus;
 exports.scanMountsForCompleted = scanMountsForCompleted;
@@ -43,10 +44,14 @@ const arrImportNotifier_1 = require("./arrImportNotifier");
 const LOG_PREFIX = '[arr-bridge]';
 const FAKE_QBIT_VERSION = '4.6.7';
 const FAKE_WEBAPI_VERSION = '2.9.3';
-/** How often to poll debrid providers for torrent status (ms). */
-const STATUS_POLL_INTERVAL_MS = 15000;
 /** How often to scan mount paths for completed files (ms). */
 const MOUNT_SCAN_INTERVAL_MS = 10000;
+/**
+ * Bounded, per-submission provider reconciliation. This is intentionally not
+ * a provider-wide inventory poll: only the provider IDs returned by the add
+ * request are queried, and only for a finite window.
+ */
+const PROVIDER_STATUS_BACKOFF_MS = [30000, 60000, 120000, 300000, 600000];
 // ===========================================================================
 // State
 // ===========================================================================
@@ -93,7 +98,7 @@ function loadTrackedTorrents() {
     }
 }
 function stateFingerprint(torrent) {
-    return `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.completionOn}|${torrent.mountScanned}|${torrent.contentPath}|${torrent.name}|${torrent.pollAttempts}`;
+    return `${torrent.state}|${torrent.progress}|${torrent.size}|${torrent.completionOn}|${torrent.mountScanned}|${torrent.mountDiscoveryEligible}|${torrent.contentPath}|${torrent.name}|${torrent.pollAttempts}|${torrent.providerStatusAttempts}|${torrent.providerStatusNextAttemptAt}|${torrent.providerStatusError}`;
 }
 /**
  * Notify the Arr client only after the provider-backed staging links exist.
@@ -142,12 +147,19 @@ async function notifyPendingArrImports() {
 let server = null;
 /** All active servers keyed by port — supports parallel test runs that share module state. */
 const servers = new Map();
-/** Status polling interval handle. */
-let statusPoller = null;
 /** Mount scanning interval handle. */
 let mountScanner = null;
 let arrImportNotifier = null;
 const arrImportInFlight = new Set();
+const providerStatusTimers = new Map();
+function providerStatusKey(hash, provider) {
+    return `${hash}:${provider}`;
+}
+function clearProviderStatusTimers() {
+    for (const timer of providerStatusTimers.values())
+        clearTimeout(timer);
+    providerStatusTimers.clear();
+}
 // ===========================================================================
 // Helpers
 // ===========================================================================
@@ -182,6 +194,18 @@ function extractMagnetName(magnet) {
 function getDownloadsPath() {
     return config_1.config.arrDownloadsPath || path_1.default.join(config_1.config.mountBase, 'downloads');
 }
+/**
+ * Maps a provider path from SchroDrive's mount namespace to the path visible
+ * inside Radarr/Sonarr. When both containers use the same mount prefix the
+ * original absolute path is retained.
+ */
+function getArrVisibleMountPath(filePath) {
+    const relativePath = path_1.default.relative(config_1.config.mountBase, filePath);
+    if (relativePath === '' || relativePath === '..' || relativePath.startsWith(`..${path_1.default.sep}`) || path_1.default.isAbsolute(relativePath)) {
+        return filePath;
+    }
+    return path_1.default.join(config_1.config.arrMountBase, relativePath);
+}
 /** Ensures the downloads staging directory exists. */
 async function ensureDownloadsDir() {
     const dir = getDownloadsPath();
@@ -206,107 +230,119 @@ async function createStableSymlink(sourcePath, symlinkPath) {
     catch { /* does not exist */ }
     await promises_1.default.symlink(path_1.default.resolve(sourcePath), symlinkPath);
 }
+function applyProviderStatus(torrent, info) {
+    torrent.pollAttempts = 0;
+    torrent.progress = info.progress / 100;
+    torrent.size = info.bytes || torrent.size;
+    torrent.name = info.name || torrent.name;
+    const status = info.status.toLowerCase();
+    const readyStatus = ['downloaded', 'seeding', 'finished', 'cached', 'completed'].includes(status);
+    const finalising = ['processing', 'downloading', 'compressing', 'uploading'].includes(status);
+    const ready = readyStatus || (info.progress >= 100 && !finalising);
+    if (!ready && finalising && info.progress >= 100)
+        torrent.progress = 0.99;
+    if (ready) {
+        torrent.progress = 1.0;
+        if (!torrent.mountScanned)
+            torrent.state = 'stalledDL';
+    }
+    else if (['error', 'dead', 'failed'].includes(status)) {
+        torrent.state = 'error';
+    }
+    else if (['queued', 'waiting'].includes(status)) {
+        torrent.state = 'queuedDL';
+    }
+    else {
+        torrent.state = 'downloading';
+    }
+    return ready;
+}
+function scheduleProviderStatusCheck(torrent, provider, providerTorrentId, attempt = 0) {
+    const key = providerStatusKey(torrent.hash, provider);
+    if (providerStatusTimers.has(key))
+        return;
+    if (attempt >= PROVIDER_STATUS_BACKOFF_MS.length) {
+        torrent.providerStatusNextAttemptAt = undefined;
+        persistTrackedTorrent(torrent);
+        console.warn(`${LOG_PREFIX} provider-ID reconciliation exhausted for ${torrent.hash.slice(0, 8)}... (${provider}); no further provider calls scheduled`);
+        return;
+    }
+    const delay = PROVIDER_STATUS_BACKOFF_MS[attempt];
+    torrent.providerStatusAttempts = attempt;
+    torrent.providerStatusNextAttemptAt = Date.now() + delay;
+    persistTrackedTorrent(torrent);
+    const timer = setTimeout(() => {
+        providerStatusTimers.delete(key);
+        reconcileSubmittedTorrent(torrent.hash, provider, providerTorrentId, attempt).catch((error) => {
+            console.warn(`${LOG_PREFIX} provider-ID reconciliation failed for ${torrent.hash.slice(0, 8)}... (${provider}): ${error?.message || String(error)}`);
+            const current = tracked.get(torrent.hash);
+            if (current)
+                scheduleProviderStatusCheck(current, provider, providerTorrentId, attempt + 1);
+        });
+    }, delay);
+    providerStatusTimers.set(key, timer);
+}
+async function reconcileSubmittedTorrent(hash, provider, providerTorrentId, attempt) {
+    const torrent = tracked.get(hash);
+    const providerImpl = providers_1.registry.get(provider);
+    if (!torrent || torrent.mountScanned || !providerImpl?.getTorrentStatus)
+        return;
+    if (!providerImpl.isConfigured()) {
+        torrent.providerStatusError = 'provider unavailable';
+        persistTrackedTorrent(torrent);
+        return;
+    }
+    torrent.providerStatusNextAttemptAt = undefined;
+    try {
+        const result = await providerImpl.getTorrentStatus(providerTorrentId);
+        if (result.status === 'missing') {
+            torrent.state = 'error';
+            torrent.providerStatusError = 'provider item missing';
+            persistTrackedTorrent(torrent);
+            console.warn(`${LOG_PREFIX} provider-ID reconciliation found no provider item for ${hash.slice(0, 8)}... (${provider})`);
+            return;
+        }
+        if (result.status === 'unknown') {
+            torrent.providerStatusError = result.reason || 'provider status unavailable';
+            persistTrackedTorrent(torrent);
+            scheduleProviderStatusCheck(torrent, provider, providerTorrentId, attempt + 1);
+            return;
+        }
+        torrent.providerStatusError = undefined;
+        const ready = applyProviderStatus(torrent, result.torrent);
+        persistTrackedTorrent(torrent);
+        if (ready) {
+            // From this point on only the local mount scanner runs. It reads the
+            // already-mounted filesystem and never calls the provider API.
+            await scanMountsForCompleted();
+            return;
+        }
+        scheduleProviderStatusCheck(torrent, provider, providerTorrentId, attempt + 1);
+    }
+    catch (error) {
+        torrent.providerStatusError = error?.message || String(error);
+        persistTrackedTorrent(torrent);
+        scheduleProviderStatusCheck(torrent, provider, providerTorrentId, attempt + 1);
+    }
+}
 // ===========================================================================
 // Debrid Status Polling
 // ===========================================================================
 /**
- * Polls debrid providers for status of all tracked torrents that are
- * still downloading. Updates progress and state accordingly.
+ * Explicit operator reconciliation. It is intentionally provider-ID scoped;
+ * it never requests a provider-wide inventory. Automatic reconciliation is
+ * scheduled only from the add response by scheduleProviderStatusCheck().
  */
 async function pollDebridStatus() {
     const pending = [...tracked.values()].filter(arrBridgeStatus_1.shouldPollTorrent);
     if (pending.length === 0)
         return;
-    // Provider listings are discovery signals; absence is not proof of failure.
-    const providers = providers_1.registry.ordered();
-    const inventories = [];
-    const submittedIdsByProvider = new Map();
     for (const torrent of pending) {
         for (const result of torrent.providerResults) {
             if (!result.success || !result.id)
                 continue;
-            const ids = submittedIdsByProvider.get(result.provider) || [];
-            if (!ids.includes(String(result.id)))
-                ids.push(String(result.id));
-            submittedIdsByProvider.set(result.provider, ids);
+            await reconcileSubmittedTorrent(torrent.hash, result.provider, String(result.id), 0);
         }
-    }
-    const toProviderTorrent = (provider, torrent) => ({
-        id: String(torrent.id),
-        provider,
-        status: torrent.status,
-        progress: torrent.progress,
-        bytes: torrent.bytes,
-        name: torrent.name,
-    });
-    for (const p of providers) {
-        try {
-            const submittedIds = submittedIdsByProvider.get(p.id) || [];
-            if (p.getTorrentStatus && submittedIds.length > 0) {
-                const items = [];
-                let complete = true;
-                for (const id of submittedIds) {
-                    const result = await p.getTorrentStatus(id);
-                    if (result.status === 'present') {
-                        items.push(toProviderTorrent(p.id, result.torrent));
-                    }
-                    else if (result.status === 'unknown') {
-                        complete = false;
-                    }
-                }
-                inventories.push({ provider: p.id, items, complete });
-                continue;
-            }
-            const result = p.listTorrentsWithStatus
-                ? await p.listTorrentsWithStatus()
-                // The legacy listing API cannot distinguish an authoritative empty
-                // inventory from a cached, partial, or failed response.  Never use it
-                // as evidence that a persisted provider ID was deleted.
-                : { torrents: await p.listTorrents(), complete: false };
-            const torrents = result.torrents;
-            const items = torrents.map((torrent) => toProviderTorrent(p.id, torrent));
-            inventories.push({ provider: p.id, items, complete: result.complete });
-        }
-        catch (err) {
-            // An unavailable provider cannot prove that a submitted torrent is gone.
-            inventories.push({ provider: p.id, items: [], complete: false });
-        }
-    }
-    for (const torrent of pending) {
-        const before = stateFingerprint(torrent);
-        // Try to find this torrent across providers
-        const lookup = (0, arrBridgeStatus_1.findProviderTorrentWithStatus)(torrent, inventories);
-        const info = lookup.match;
-        if (info) {
-            torrent.pollAttempts = 0;
-            torrent.progress = info.progress / 100; // Normalise to 0.0–1.0
-            torrent.size = info.bytes || torrent.size;
-            torrent.name = info.name || torrent.name;
-            // Map debrid status to qBit state
-            const s = info.status.toLowerCase();
-            if (s === 'downloaded' || s === 'seeding' || s === 'finished' ||
-                s === 'cached' || s === 'completed' || info.progress >= 100) {
-                torrent.progress = 1.0;
-                // Don't set to uploading yet — wait for mount scan to find files
-                if (!torrent.mountScanned) {
-                    torrent.state = 'stalledDL'; // Signal: ready but waiting for mount
-                }
-            }
-            else if (s === 'error' || s === 'dead' || s === 'failed') {
-                torrent.state = 'error';
-            }
-            else if (s === 'queued' || s === 'waiting') {
-                torrent.state = 'queuedDL';
-            }
-            else {
-                torrent.state = 'downloading';
-            }
-        }
-        else if (lookup.authoritativeMissing) {
-            torrent.state = 'error';
-        }
-        if (before !== stateFingerprint(torrent))
-            persistTrackedTorrent(torrent);
     }
 }
 // ===========================================================================
@@ -317,7 +353,7 @@ async function pollDebridStatus() {
  * that are ready (progress = 1.0) but haven't been symlinked yet.
  */
 async function scanMountsForCompleted() {
-    const ready = [...tracked.values()].filter((t) => t.progress >= 1.0 && !t.mountScanned && t.state !== 'error');
+    const ready = [...tracked.values()].filter((t) => (t.progress >= 1.0 || t.mountDiscoveryEligible === true) && !t.mountScanned && t.state !== 'error');
     if (ready.length === 0)
         return;
     await ensureDownloadsDir();
@@ -327,6 +363,7 @@ async function scanMountsForCompleted() {
             const providers = config_1.config.providers;
             let foundPath = null;
             let foundFiles = [];
+            const releaseName = torrent.requestedName || torrent.name;
             for (const providerId of providers) {
                 const providerRoot = path_1.default.join(config_1.config.mountBase, providerId);
                 const allDir = path_1.default.join(providerRoot, '__all__');
@@ -334,7 +371,10 @@ async function scanMountsForCompleted() {
                 const searchDirs = [allDir, providerRoot];
                 for (const searchDir of searchDirs) {
                     try {
-                        const match = await findBestMountMatch(searchDir, torrent.name);
+                        // ARR downloads must never be satisfied by a merely similar
+                        // release already visible in __all__. A fuzzy match can make a
+                        // new release import the old release for the same episode.
+                        const match = await findBestMountMatch(searchDir, releaseName, { exactRelease: true });
                         if (match) {
                             foundPath = match.path;
                             foundFiles = match.files;
@@ -351,12 +391,12 @@ async function scanMountsForCompleted() {
             }
             if (foundPath && foundFiles.length > 0) {
                 // Create symlinks in the downloads staging directory
-                const torrentDir = path_1.default.join(getDownloadsPath(), torrent.category || '', (0, utils_1.sanitiseName)(torrent.name));
+                const torrentDir = path_1.default.join(getDownloadsPath(), torrent.category || '', (0, utils_1.sanitiseName)(releaseName));
                 await promises_1.default.mkdir(torrentDir, { recursive: true });
                 for (const file of foundFiles) {
                     const symlinkPath = path_1.default.join(torrentDir, file.name);
                     try {
-                        await createStableSymlink(file.path, symlinkPath);
+                        await createStableSymlink(getArrVisibleMountPath(file.path), symlinkPath);
                     }
                     catch (err) {
                         console.error(`${LOG_PREFIX} Failed to create symlink for ${file.name}: ${err?.message}`);
@@ -465,7 +505,7 @@ function mountNameScore(target, candidate) {
     return sharedTokens >= 3 ? 1000 + sharedTokens * 100 + overlap : -1;
 }
 /** Resolve a completed torrent to its best mount entry. */
-async function findBestMountMatch(searchDir, torrentName) {
+async function findBestMountMatch(searchDir, torrentName, options = {}) {
     const entries = await promises_1.default.readdir(searchDir, { withFileTypes: true });
     const target = normaliseMountName(torrentName);
     if (!target)
@@ -479,6 +519,10 @@ async function findBestMountMatch(searchDir, torrentName) {
             const discovered = await scanDirRecursive(fullPath);
             if (!discovered.length)
                 continue;
+            const exactDirectory = target === candidate;
+            const exactFile = discovered.some(file => target === normaliseMountName(file.name));
+            if (options.exactRelease && !exactDirectory && !exactFile)
+                continue;
             const directoryScore = mountNameScore(target, candidate);
             const fileScore = Math.max(...discovered.map(file => mountNameScore(target, normaliseMountName(file.name))));
             const score = Math.max(directoryScore, fileScore);
@@ -488,8 +532,9 @@ async function findBestMountMatch(searchDir, torrentName) {
         else if (entry.isFile() && isVideoFile(entry.name)) {
             const stat = await promises_1.default.stat(fullPath);
             const score = mountNameScore(target, candidate);
-            if (score >= 0)
+            if (score >= 0 && (!options.exactRelease || target === candidate)) {
                 files.push({ path: searchDir, files: [{ name: entry.name, size: stat.size, path: fullPath }], score });
+            }
         }
     }
     return [...directories, ...files].sort((a, b) => b.score - a.score)[0] || null;
@@ -666,6 +711,7 @@ async function handleAddTorrent(req, res) {
             const torrent = {
                 hash,
                 name,
+                requestedName: name,
                 magnet,
                 state: 'downloading',
                 progress: 0,
@@ -680,6 +726,7 @@ async function handleAddTorrent(req, res) {
                 files: [],
                 pollAttempts: 0,
                 mountScanned: false,
+                mountDiscoveryEligible: false,
             };
             tracked.set(hash, torrent);
             persistTrackedTorrent(torrent);
@@ -698,7 +745,13 @@ async function handleAddTorrent(req, res) {
                     console.error(`${LOG_PREFIX} ❌ All providers failed for "${name}"`);
                 }
                 else {
+                    torrent.mountDiscoveryEligible = true;
                     console.log(`${LOG_PREFIX} ✅ Submitted "${name}" to ${successCount} provider(s)`);
+                    for (const result of results) {
+                        if (result.success && result.result?.id) {
+                            scheduleProviderStatusCheck(torrent, result.provider, String(result.result.id));
+                        }
+                    }
                 }
                 persistTrackedTorrent(torrent);
             })
@@ -1026,6 +1079,7 @@ function handleSyncMaindata(req, res) {
 // ===========================================================================
 /** Clears all tracked torrents — used by tests to ensure isolation between runs. */
 function clearTrackedForTests() {
+    clearProviderStatusTimers();
     tracked.clear();
 }
 /**
@@ -1084,14 +1138,7 @@ async function startArrBridge() {
         console.log(`${LOG_PREFIX} Unimplemented endpoint: ${req.method} ${req.path}`);
         res.json({});
     });
-    // Start polling services once (shared across concurrent test bridges)
-    if (!statusPoller) {
-        statusPoller = setInterval(() => {
-            pollDebridStatus().catch((err) => {
-                console.error(`${LOG_PREFIX} Status poll error: ${err?.message}`);
-            });
-        }, STATUS_POLL_INTERVAL_MS);
-    }
+    console.log(`${LOG_PREFIX} provider status polling disabled (scoped post-add checks only)`);
     if (!mountScanner) {
         mountScanner = setInterval(() => {
             scanMountsForCompleted().catch((err) => {
@@ -1170,10 +1217,7 @@ async function stopArrBridge() {
         server = null;
     // Only stop pollers when last server is gone
     if (servers.size === 0) {
-        if (statusPoller) {
-            clearInterval(statusPoller);
-            statusPoller = null;
-        }
+        clearProviderStatusTimers();
         if (mountScanner) {
             clearInterval(mountScanner);
             mountScanner = null;

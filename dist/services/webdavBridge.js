@@ -35,7 +35,7 @@ const utils_1 = require("../core/utils");
 const httpClient_1 = require("../core/httpClient");
 const rateLimiter_1 = require("../core/rateLimiter");
 const tokenRotator_1 = require("../core/tokenRotator");
-const providers_1 = require("../providers");
+const registry_1 = require("../providers/registry");
 const db_1 = require("../core/db");
 const errors_1 = require("../core/errors");
 const mediaClassifier_1 = require("../core/mediaClassifier");
@@ -1343,7 +1343,7 @@ class WebDAVBridge {
         let dirs = [];
         try {
             // Use the provider registry to fetch directories — provider-agnostic
-            const providerImpl = providers_1.registry.get(this.provider);
+            const providerImpl = registry_1.registry.get(this.provider);
             if (providerImpl) {
                 dirs = await providerImpl.fetchDirectories();
             }
@@ -1390,7 +1390,7 @@ class WebDAVBridge {
         let files = [];
         try {
             // Use provider registry if available
-            const providerImpl = providers_1.registry.get(this.provider);
+            const providerImpl = registry_1.registry.get(this.provider);
             if (providerImpl?.fetchTorrentFiles) {
                 files = await providerImpl.fetchTorrentFiles(dir.id);
             }
@@ -1490,7 +1490,7 @@ class WebDAVBridge {
         try {
             const url = await retryWithBackoff(async () => {
                 // Use provider registry for provider-agnostic resolution
-                const providerImpl = providers_1.registry.get(this.provider);
+                const providerImpl = registry_1.registry.get(this.provider);
                 if (providerImpl && this.provider !== "realdebrid" && this.provider !== "torbox") {
                     // New providers (AllDebrid, Premiumize, etc.) use the interface
                     return providerImpl.resolveDownloadUrl(dir.id, file.id, file.linkIndex);

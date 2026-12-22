@@ -189,6 +189,9 @@ exports.config = {
     tokenResetTimezone: process.env.TOKEN_RESET_TIMEZONE || 'Australia/Sydney',
     // Mount settings
     mountBase: defaultMountBase,
+    // Path prefix visible inside the Arr containers. It may differ from the
+    // SchroDrive mount namespace when the containers use a remote path mapping.
+    arrMountBase: process.env.ARR_MOUNT_BASE || defaultMountBase,
     rclonePath: process.env.RCLONE_PATH || "rclone",
     // An explicit MOUNT_OPTIONS value is a complete rclone override. When it is
     // absent, mount.ts composes its arguments from the individual MOUNT_* values.
