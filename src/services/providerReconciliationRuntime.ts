@@ -58,8 +58,8 @@ export function providerReconciliationRoutes(providerId = "alldebrid"): { movies
       }
     : undefined;
   return {
-    movies: { kind: "radarr", baseUrl: config.providerReconciliationRadarrUrl, apiKey: config.providerReconciliationRadarrApiKey, sourcePathPrefix, importMode: "Copy", symlinkLibraryPath: config.providerReconciliationMoviesLibraryPath || undefined, stagingPath: stagingRoot ? stagingRoot + "/radarr" : undefined, mountReadyPollMs: stagingRoot ? config.providerReconciliationMountReadyPollMs : undefined, providerItemStatus },
-    shows: { kind: "sonarr", baseUrl: config.providerReconciliationSonarrUrl, apiKey: config.providerReconciliationSonarrApiKey, sourcePathPrefix, importMode: "Copy", symlinkLibraryPath: config.providerReconciliationShowsLibraryPath || undefined, stagingPath: stagingRoot ? stagingRoot + "/sonarr" : undefined, mountReadyPollMs: stagingRoot ? config.providerReconciliationMountReadyPollMs : undefined, providerItemStatus },
+    movies: { kind: "radarr", baseUrl: config.providerReconciliationRadarrUrl, apiKey: config.providerReconciliationRadarrApiKey, sourcePathPrefix, importMode: "Copy", symlinkLibraryPath: config.providerReconciliationMoviesLibraryPath || undefined, stagingPath: stagingRoot ? stagingRoot + "/radarr" : undefined, mountReadyPollMs: stagingRoot ? config.providerReconciliationMountReadyPollMs : undefined, mountReadyTimeoutMs: stagingRoot ? config.providerReconciliationMountReadyTimeoutMs : undefined, providerItemStatus },
+    shows: { kind: "sonarr", baseUrl: config.providerReconciliationSonarrUrl, apiKey: config.providerReconciliationSonarrApiKey, sourcePathPrefix, importMode: "Copy", symlinkLibraryPath: config.providerReconciliationShowsLibraryPath || undefined, stagingPath: stagingRoot ? stagingRoot + "/sonarr" : undefined, mountReadyPollMs: stagingRoot ? config.providerReconciliationMountReadyPollMs : undefined, mountReadyTimeoutMs: stagingRoot ? config.providerReconciliationMountReadyTimeoutMs : undefined, providerItemStatus },
   };
 }
 

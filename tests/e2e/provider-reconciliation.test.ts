@@ -208,6 +208,28 @@ describe('provider reconciliation direct intake', () => {
     expect(arr.submitted).toHaveLength(1);
   });
 
+  test('bounds mount readiness and never polls the provider while waiting', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'provider-mount-timeout-'));
+    let providerStatusCalls = 0;
+    const event: DirectFileEvent = {
+      provider: 'alldebrid', providerItemId: 'alldebrid:mount-timeout', action: 'added',
+      path: 'Movie (2026).mkv', tree: [{ path: 'Movie (2026).mkv', size: 10 }],
+      sourceCategory: 'Movies', observedAt: new Date().toISOString(), stableDedupeKey: 'mount-timeout',
+    };
+    try {
+      const arr = new HttpArrClient();
+      await expect(arr.submitScan({
+        kind: 'radarr', baseUrl: 'http://radarr.test', apiKey: 'fixture-key',
+        sourcePathPrefix: root, stagingPath: path.join(root, 'staging'),
+        mountReadyPollMs: 5, mountReadyTimeoutMs: 20,
+        providerItemStatus: async () => { providerStatusCalls += 1; return 'present'; },
+      }, event)).rejects.toBeInstanceOf(ProviderMountNotReadyError);
+      expect(providerStatusCalls).toBe(0);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test('suppresses duplicate delivery and emits deletion from a missing status item', async () => {
     const store = new InMemoryIntakeStateStore();
     const arr = new FakeArr();
