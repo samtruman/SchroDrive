@@ -431,13 +431,13 @@ async function waitForProviderMount(route, event) {
     if (!route.sourcePathPrefix)
         return;
     const pollMs = Math.max(50, route.mountReadyPollMs ?? 500);
+    const timeoutMs = Math.max(0, route.mountReadyTimeoutMs ?? 30000);
     const paths = providerTreePaths(route, event);
     if (paths.length === 0)
         return;
     let missing = paths;
     let attempts = 0;
-    let lastRefreshAt = Date.now();
-    const refreshCooldownMs = Math.max(5000, pollMs * 10);
+    const deadline = Date.now() + timeoutMs;
     while (missing.length > 0) {
         attempts += 1;
         for (const candidate of paths) {
@@ -457,25 +457,14 @@ async function waitForProviderMount(route, event) {
         }
         if (missing.length === 0)
             return;
-        if (route.providerItemStatus && attempts % 10 === 0) {
-            console.log(`[provider-reconciliation] checking provider status: ${event.provider}:${event.providerItemId}`);
-            const providerStatus = await route.providerItemStatus(event.providerItemId);
-            console.log(`[provider-reconciliation] provider status: ${event.provider}:${event.providerItemId} -> ${providerStatus}`);
-            if (providerStatus === 'missing') {
-                throw new Error(`Provider item ${event.provider}:${event.providerItemId} is no longer available; mount readiness wait aborted`);
-            }
-        }
-        // Re-issue the targeted refresh while rclone is still materialising the
-        // provider item. This is deliberately unbounded: a fixed timeout caused
-        // valid events to be deferred while the mount was still indexing.
-        if (Date.now() - lastRefreshAt >= refreshCooldownMs) {
-            await refreshProviderMount(route, event);
-            lastRefreshAt = Date.now();
+        if (Date.now() >= deadline) {
+            throw new ProviderMountNotReadyError(`Provider mount did not materialize ${missing.length} file(s) within ${timeoutMs}ms`);
         }
         if (attempts === 1 || attempts % 10 === 0) {
             console.log(`[provider-reconciliation] waiting for mount: ${event.provider}:${event.providerItemId}; missing ${missing.length} file(s); attempt ${attempts}`);
         }
-        await new Promise((resolve) => setTimeout(resolve, pollMs));
+        const remainingMs = Math.max(1, deadline - Date.now());
+        await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, remainingMs)));
     }
 }
 function providerTreePaths(route, event) {
